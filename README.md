@@ -22,6 +22,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [使用 yujian](docs/使用.md) | 加入依赖、发送一句话、加入自己的工具、保存和打开会话、接入已有的事件循环、使用记忆和技能 |
+| [配置](docs/配置.md) | 供应商和密钥、模型的资料和价格、代理，以及全部配置项 |
+| [examples/ask.rs](examples/ask.rs) | 示例：发送一句话，逐字显示回答 |
+| [examples/sensor.rs](examples/sensor.rs) | 示例：加入自己的工具，让模型读取电脑的温度 |
+
 ## 占用
 
 | 编译方式 | 程序大小 | HTTP，对话时最高 | HTTPS，对话时最高 |
