@@ -1,0 +1,433 @@
+//! 会话之间的消息，会话这一头：开门、听敲门的、收信进日志，回答自己起的命令（见 [`crate::core::door`]）。
+//!
+//! 信只在发请求以前写进日志（和别处交进来的话走同一条路，见 [`super::Note`]）：会话空闲就为它开一个回合，正忙的跟着下一次请求走。
+//! 两个会话互相说话不会没完没了：每封信写着自己是第几手，读到信的会话再发就是下一手，到了 `message.hops` 就不再发，两边各记一行给人看；
+//! 人说一句话，从头算起。
+
+use crate::base::split::lean;
+use std::io::ErrorKind;
+
+use super::kids::Halt;
+use super::presets::worn;
+use super::{Core, Note, Session, SessionId, Sink, St, Words, hush, kick, meter, words};
+use crate::base::door::Sent;
+use crate::base::ev::{self, Loop};
+use crate::base::{disk, fmt, fsx, rpc, sys};
+use crate::core::acp::Update;
+use crate::core::door::{Door, Letter};
+use crate::core::jobs::number;
+use crate::core::log::{self, Log, More};
+use crate::core::opt;
+use crate::core::tools::{Arg::{N, S}, fill, join};
+
+/// 会话的套接字上有人来连，或者连着的一条说话了。
+pub(super) const K_DOOR: u32 = 11 << 24;
+
+/// 一句话最长多少字节。
+const LINE: usize = 4096;
+
+/// 这一轮来回里已经记过「暂停了」，放在转手次数的最高一位：次数重新算的时候它跟着没了。
+const SAID: u32 = 1 << 31;
+
+/// 连着的一条，还没有说完一句，或者说完了等着答。
+pub(super) struct Caller {
+    pub(super) line: sys::Pipe,
+    pid: i32,
+    /// 连的是哪个会话。
+    pub(super) session: u32,
+    got: rpc::Lines,
+    /// 等着打开这个会话，见 [`Core::give`]。
+    pub(super) want: bool,
+}
+
+#[cfg(test)]
+impl Caller {
+    /// 测试用：进程 `pid` 连着会话 `session` 的一条。
+    pub fn by(line: sys::Pipe, pid: u32, session: u32) -> Caller {
+        Caller { line, pid: pid as i32, session, got: rpc::Lines::new(LINE), want: false }
+    }
+}
+
+impl Session {
+    /// 会话间的消息到此为止：记一行给人看，这一轮来回里只记一次。
+    #[cold]
+    fn pause(&mut self) -> bool {
+        let first = self.hops & SAID == 0;
+        self.hops = opt::MESSAGE_HOPS.get() | SAID;
+        first
+    }
+
+    /// 去看收件目录里有没有新的信，`bind`、`done`、交回的见 [`Door::look`]。
+    #[cold]
+    pub(super) fn look(&mut self, bind: bool, done: Option<(Letter, bool)>) -> u32 {
+        let out = self.log.out();
+        self.door.get_or_insert_with(#[cold] || Door::new(&self.dir)).look(out, bind, done)
+    }
+
+    /// 套接字不再有人听。
+    #[cold]
+    fn deafen(&mut self) {
+        if self.ear > 0 {
+            sys::close(core::mem::take(&mut self.ear));
+        }
+    }
+}
+
+impl Drop for Session {
+    /// 关门：把套接字的文件删掉。日志的锁放开以前删，不会删到别的程序刚开的那一个。没有写过日志的，没有门。
+    #[lean]
+    fn drop(&mut self) {
+        self.deafen();
+        if self.log.len() > 0 && !self.dir.as_os_str().is_empty() {
+            let (path, out) = (self.dir.join("sock"), self.log.out());
+            disk::task(Box::new(#[cold] move || {
+                let _ = fsx::unlink(&path, false);
+                drop(out);
+            }));
+        }
+    }
+}
+
+impl Core {
+    /// 就要退出了，不再等事件：锁写完最后几行才放开，套接字先没有人听，来打开会话的看得出要等一等（见 [`crate::core::door::open`]）。
+    #[cold]
+    pub fn leaving(&mut self) {
+        self.sessions.iter_mut().for_each(Session::deafen);
+    }
+
+    /// 会话 `i` 是打开的已有的一个：开门，看不在的时候有没有信来。新的会话在建日志的时候就开了门（见 [`disk::Out::ear`]）。子代理的当场先看一遍：
+    /// 没有轮到的任务要排在人说的话前面，见 [`Core::shelve`]。
+    #[cold]
+    #[inline(never)]
+    pub(super) fn open_door(&mut self, i: usize) {
+        let s = &mut self.sessions[i];
+        if s.sub {
+            s.door.insert(Door::new(&s.dir)).work(&s.log.out(), None);
+        }
+        s.look(true, None);
+    }
+
+    /// 子代理的会话 `i` 单独打开、日志读完了：退出的时候还排着没有轮到的任务在它的收件目录里，照停在一半的一轮写进日志，不自己开始做（同已经开始做的，
+    /// 见 [`super::resume`]），人说了话才接着做。派它的又给它发了话才打开的不经过这里，照常做。
+    #[cold]
+    #[inline(never)]
+    pub(super) fn shelve(&mut self, i: usize, lp: &mut Loop) {
+        if !self.sessions[i].sub || !matches!(self.sessions[i].st, St::Idle) {
+            return;
+        }
+        self.visit(i, lp);
+        if self.kids.iter().any(#[cold] |k| k.at as usize == i) {
+            return;
+        }
+        let from = self.sessions[i].log.len();
+        for n in core::mem::take(&mut self.sessions[i].notes) {
+            match n.words {
+                Words::Letter(_) if n.quiet => self.receive(i, 0, n, &mut hush),
+                _ => self.sessions[i].notes.push(n),
+            }
+        }
+        let s = &mut self.sessions[i];
+        s.st = St::Idle;
+        if s.log.len() > from {
+            let _ = s.log.append(&mut self.pen, &mut meter(), &mut #[cold] |o| log::end(o, "aborted", None));
+        }
+    }
+
+    /// 收件目录看过了一遍：到了的信、绑好的套接字，取来。
+    #[cold]
+    #[inline(never)]
+    pub(super) fn visit(&mut self, i: usize, lp: &mut Loop) {
+        let s = &mut self.sessions[i];
+        let (ear, letters, looked, short) = s.door.as_ref().map(#[cold] |d| d.take()).unwrap_or_default();
+        if ear > 0 {
+            lp.set(ear, K_DOOR | i as u32, ev::READ);
+            s.ear = ear;
+        }
+        // 描述符用完了，有的没有看成：一秒以后再看，见 [`Core::knocked`]。
+        if short {
+            lp.timer(1000, K_DOOR | i as u32);
+        }
+        // 子代理：里面有没有派它的会话说的。
+        let boss = if s.sub { s.origin() } else { None };
+        let boss = boss.map(|o| fill(",\"from\":\"@\"", &[S(&o.parent)]));
+        // 看到信以前就停下了的：不照它做，信留着。单独打开的，打开以前就在的也是，见 [`Core::shelve`]。
+        let kid = self.kids.iter().find(#[cold] |k| k.at as usize == i);
+        let (halted, alone) = (kid.is_some_and(#[cold] |k| k.halt != Halt::No), boss.is_some() && kid.is_none());
+        let s = &mut self.sessions[i];
+        let (mut paused, mut told) = (false, false);
+        for mut l in letters {
+            if l.hops == 0 {
+                // 对方到了上限。从人上一次说话以后没有收过信的，不在这一轮来回里。
+                paused |= s.hops > 0 && s.pause();
+                continue;
+            }
+            // 说完一句就退出的那种运行里不为它开回合：信还在，下次打开时再答。
+            let tail = core::mem::take(&mut l.tail);
+            // 没有写进日志又放回来的，已经算过了。
+            let (theirs, old) = (boss.as_ref().is_some_and(|b| tail.starts_with(&**b)), alone && l.old);
+            told |= !l.quiet && theirs && !halted && !old;
+            let quiet = l.quiet || s.single.is_some() || old || theirs && halted;
+            s.notes.push(Note { words: Words::Letter(Box::new(l)), tail, quiet, kept: true });
+        }
+        if s.roused() {
+            kick(lp, i, 0);
+        }
+        if paused {
+            self.adopt(i, Core::PAUSED);
+        }
+        if boss.is_some() {
+            self.owe(i, told, if short { None } else { Some(looked) });
+        }
+    }
+
+    /// 会话 `i` 的门上有动静：有人来连，或者连着的说话了。来连的全接下来，连着的都听一遍；连上什么都不说就断开的是敲门。
+    #[lean]
+    pub(super) fn knocked(&mut self, i: usize, lp: &mut Loop) {
+        let most = opt::CONNECTIONS.get() as usize;
+        let (mut knocked, mut out, mut k) = (self.sessions[i].door.as_ref().is_some_and(#[cold] |d| d.again()), false, 0);
+        while self.sessions[i].ear > 0 && self.callers.len() < most {
+            match sys::accept(self.sessions[i].ear) {
+                Ok((line, pid)) => self.callers.push(Caller { line, pid, session: i as u32, got: rpc::Lines::new(LINE), want: false }),
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) => {}
+                Err(e) => {
+                    out = e.kind() != ErrorKind::WouldBlock;
+                    break;
+                }
+            }
+        }
+        while k < self.callers.len() {
+            // 断开了的，最后一条挪到它的位子上。
+            k += (self.callers[k].session as usize != i || self.heard(k, lp, &mut knocked)) as usize;
+        }
+        if knocked {
+            self.sessions[i].look(false, None);
+        }
+        // 描述符用完了这一类：一秒以后再接，不然它一直可读，循环停不下来。
+        if out {
+            lp.timer(1000, K_DOOR | i as u32);
+        }
+        // 满了的先不接，排在系统里；空出了位子，哪个会话的都接着接。
+        let full = self.callers.len() >= most;
+        for (j, s) in self.sessions.iter().enumerate() {
+            if s.ear > 0 {
+                lp.set(s.ear, K_DOOR | j as u32, if full || out && j == i { 0 } else { ev::READ });
+            }
+        }
+        self.give(i, lp);
+    }
+
+    /// 读连着的第 `k` 条现有的，说完了一句就答。交回它还连着没有；一句都没有说就断开的，记进 `knocked`。
+    #[lean]
+    fn heard(&mut self, k: usize, lp: &mut Loop, knocked: &mut bool) -> bool {
+        let c = &mut self.callers[k];
+        let (fd, i) = (sys::raw(&c.line), c.session);
+        let (open, mut out) = (c.got.fill(fd), Vec::new());
+        let line = c.got.line();
+        *knocked |= !open && line.is_none();
+        let stay = match line {
+            Some(line) => self.reply(k, line, &mut out, lp),
+            None => open,
+        };
+        // 一句回答放得进空的缓冲。
+        sys::send(fd, &out);
+        if stay {
+            lp.set(fd, K_DOOR | i, ev::READ);
+        } else {
+            lp.del(fd);
+            self.callers.swap_remove(k);
+        }
+        stay
+    }
+
+    /// 答第 `k` 条说的一句，写进 `out`。交回连接要不要留着：答完了的断开，要晚一点才答得出的留在 [`Core::callers`] 里。
+    #[lean]
+    fn reply(&mut self, k: usize, line: Result<String, i32>, out: &mut Vec<u8>, lp: &mut Loop) -> bool {
+        let (i, pid, fd) = (self.callers[k].session as usize, self.callers[k].pid, sys::raw(&self.callers[k].line));
+        match line.as_deref().map_err(#[cold] |code| *code).and_then(rpc::read) {
+            // 听完了再办，见 [`Core::give`]。只有用这个库的程序会问，编号总是 1。
+            Ok(call) if &*call.method == "_yujian/handover" && !self.stays(i) => {
+                self.callers[k].want = true;
+                true
+            }
+            // 交给了帮手的由它来答，这里的一份马上关掉。
+            Ok(call) if &*call.method == "_yujian/aide" && self.inside(i, pid) => {
+                let sent = self.assist(k);
+                lp.lend(self.aide.as_ref().map(sys::raw), matches!(sent, Sent::All | Sent::Part).then_some(fd));
+                match sent {
+                    Sent::All => {}
+                    Sent::Part | Sent::Full => rpc::fault(call.id, rpc::BUSY, "Helper program is busy", "", out),
+                    Sent::Gone => rpc::fault(call.id, rpc::INTERNAL, "Helper program could not be started", "", out),
+                }
+                false
+            }
+            Ok(call) => self.answer(i, self.inside(i, pid).then_some(pid), &call, out, lp),
+            Err(code) => {
+                rpc::fault("null", code, "invalid request", "", out);
+                false
+            }
+        }
+    }
+
+    /// 答一句：一种方法一支。`own` 是问的那条命令的进程号，这个会话自己起的才有（见 [`Core::inside`]）；外面的不告诉它什么，命令自己照外面的办（见 [`crate::core::peers`]）。
+    #[lean]
+    pub(super) fn answer(&mut self, i: usize, own: Option<i32>, call: &rpc::Call, out: &mut Vec<u8>, lp: &mut Loop) -> bool {
+        let (inside, pid) = (own.is_some(), own.unwrap_or(0));
+        let leaves = matches!(&*call.method, "_yujian/leave" | "_yujian/handover") && self.leaves(i);
+        let off = self.sessions[i].barred();
+        let text = #[cold] |key| {
+            let mut out = String::new();
+            call.params.child(key).map(#[cold] |v| v.unescape_into(&mut out));
+            out
+        };
+        // 说的是第几个子代理、后台命令；不是的是 0，编号从 1 起。
+        let job = #[cold] |key| number(&text(key)).unwrap_or(0);
+        let said = match &*call.method {
+            _ if leaves => "true".into(),
+            // 别的窗口要打开它：只能留在这里。
+            "_yujian/handover" => "false".into(),
+            "_yujian/tools" if inside => {
+                let (chars, unread) = (opt::MESSAGE_CHARS.get() as u64, opt::MESSAGE_UNREAD.get() as u64);
+                let s = &self.sessions[i];
+                let cwd = s.cwd.to_string_lossy();
+                fill("{\"off\":%,\"chars\":%,\"unread\":%,\"cwd\":\"@\",\"preset\":%}", &[N(off as u64), N(chars), N(unread), S(&cwd), S(worn(&s.rest, s.cut))])
+            }
+            "_yujian/tools" => "{}".into(),
+            // 派一个子代理，任务已经在它的收件目录里：答它是第几个。
+            "_yujian/agent" if inside => match self.fork(i, pid, call.params.child("fork").is_some()) {
+                Err(why) => why.into(),
+                // 只问带不带得了：还没有建它的目录。带到的那里以前压缩过的说一声。
+                Ok(Some(f)) if call.params.child("id").is_none() => if self.folded(i, &f) { "{\"ok\":1,\"folded\":1}" } else { "{\"ok\":1}" }.into(),
+                Ok(fork) => match self.spawn(i, &text("id"), &text("title"), &text("model"), &text("effort"), fork) {
+                    Some(n) => fill("{\"job\":%}", &[N(n as u64)]),
+                    None => self.refusal(i, &text("model"), &text("effort")),
+                },
+            },
+            "_yujian/tiers" if inside => self.offers(i),
+            // 给派它的会话的信没有发成。
+            "_yujian/unsent" if inside => {
+                self.unsent(i);
+                "{}".into()
+            }
+            // 给子代理的信放好了：没有开着的打开，它自己收信。打不开的再问一遍为什么：刚才还打得开。
+            "_yujian/sent" if inside => {
+                if self.rouse(i, job("to"), lp) { "{\"ok\":true}".into() } else { fill("{\"ok\":false%}", &[S(&self.kin(i, &text("to")))]) }
+            }
+            "_yujian/stop" if inside => if self.call_off(i, job("id"), lp) { "{\"ok\":true}" } else { "{}" }.into(),
+            // 照日志看不出现在怎样的几个；日志还有几行排着等写盘的说一声，那一头等一等再看（见 [`crate::core::peers::Me::own`]）。
+            "_yujian/jobs" if inside => {
+                let busy = self.sessions[i].log.out().busy(false);
+                let mut more = join(&[if busy { ",\"busy\":1" } else { "" }, &rows(&self.sessions[i].log)]);
+                fill("{\"now\":\"%\"%}", &[S(&self.now(i, &mut more)), S(&more)])
+            }
+            // 查用量：累计由那一头照日志加。日志还有几行排着的，同上。
+            "_yujian/usage" if inside => {
+                let (s, sid) = (&self.sessions[i], SessionId(i as u32));
+                let (size, line) = (self.window(sid), self.fold_line(sid));
+                let busy = join(&[if s.log.out().busy(false) { ",\"busy\":1" } else { "" }, &rows(&s.log)]);
+                fill("{\"used\":%,\"window\":%,\"line\":%%}", &[N(self.used(i)), N(size), N(if line < u64::MAX { line } else { 0 }), S(&busy)])
+            }
+            // 下一封是第几手；到了上限是 0，那一头就知道不能发。`to` 是派它的会话、它派的子代理的，另说是哪个会话。
+            "_yujian/send" if inside => {
+                let who = self.kin(i, &text("to"));
+                let s = &mut self.sessions[i];
+                let hops = s.hops as u64 + 1;
+                let over = s.hops & !SAID >= opt::MESSAGE_HOPS.get();
+                if over && s.pause() {
+                    self.adopt(i, Core::PAUSED);
+                }
+                fill("{\"hops\":%%}", &[N(if over { 0 } else { hops }), S(&who)])
+            }
+            _ => {
+                rpc::fault(call.id, rpc::NO_METHOD, "method not found", "", out);
+                return false;
+            }
+        };
+        rpc::reply(call.id, out);
+        out.extend_from_slice(said.as_bytes());
+        out.extend_from_slice(b"}\n");
+        false
+    }
+
+    /// 进程 `pid` 是会话 `i` 正在跑的命令，或者它起的。用 `setsid` 甩开了的不算，已经没了的也不算。
+    #[cold]
+    fn inside(&self, i: usize, pid: i32) -> bool {
+        let sid = sys::sid(pid) as u32;
+        let run = match &self.sessions[i].st {
+            St::Tool(run) => run.sh.as_ref().is_some_and(#[cold] |sh| sh.pid() == sid),
+            _ => false,
+        };
+        run || self.jobs.iter().any(#[cold] |j| j.session as usize == i && j.pid() == sid)
+    }
+
+    /// 会话 `i` 的门关上，连着的都断开。
+    #[lean]
+    pub(super) fn shut(&mut self, i: usize, lp: &mut Loop) {
+        let s = &mut self.sessions[i];
+        lp.timer_del(K_DOOR | i as u32);
+        if s.ear > 0 {
+            lp.del(s.ear);
+        }
+        self.callers.retain(#[cold] |c| {
+            let keep = c.session as usize != i;
+            if !keep {
+                lp.del(sys::raw(&c.line));
+            }
+            keep
+        });
+    }
+
+    /// 别处交进来的第 `k` 句 `n` 不在手里。子代理的报告见 [`Core::recite`]；是一封信的：写进日志，读到哪写到哪，不整份放在内存里。真的写进文件以后才删它（见 [`Door::look`]）。
+    #[lean]
+    pub(super) fn receive(&mut self, i: usize, k: usize, n: Note, sink: Sink) {
+        // 排着要写的太多了：剩下的信留到下一次请求，不都攒在内存里。
+        if k > 0 && disk::full() {
+            return self.sessions[i].notes.push(n);
+        }
+        if let Words::Report(r) = &n.words {
+            return self.recite(i, r, &n.tail, sink);
+        }
+        let Note { words: Words::Letter(mut l), tail, .. } = n else { return };
+        let mut buf = [0; 4096];
+        let mut read = #[cold] |all: usize, buf: &mut [u8]| {
+            // 开着它的时候读过一遍，多半还在内存里。
+            let n = fsx::read_some(&l.file, buf, l.at + all as u64, true, false).unwrap_or(0);
+            // 切在一个字中间的，下一次再读。
+            let n = n - fmt::torn(&buf[..n]);
+            if n > 0 {
+                sink(SessionId(i as u32), &Update::UserMessageChunk { text: core::str::from_utf8(&buf[..n]).unwrap_or_default() });
+            }
+            n
+        };
+        let wrote = self.push_with(i, "", Some(&mut More { buf: &mut buf, have: 0, read: &mut read }), &tail);
+        let s = &mut self.sessions[i];
+        if wrote {
+            s.hops = l.hops;
+        }
+        l.tail = tail;
+        s.look(false, Some((*l, wrote)));
+    }
+}
+
+/// 分叉以前有几行，见 [`Log::own`]：那一头只看它自己的日志，行号要从那里数起。不是分出来的不说。
+#[cold]
+fn rows(log: &Log) -> String {
+    if log.own() > 0 { fill(",\"rows\":%", &[N(log.own() as u64)]) } else { String::new() }
+}
+
+/// 撤掉了、又没有再给过一遍就退出了的信：重开的时候再给一遍，跟着下一次请求走。
+#[cold]
+#[inline(never)]
+pub(super) fn recall(s: &mut Session, io: &mut [u8]) {
+    for i in s.log.own()..s.log.len() {
+        let e = &s.log.entries()[i];
+        // 撤掉的行在索引里都成了不算数的，那一位别的行也用：看行首。
+        if e.kind != log::OTHER || e.flags & log::PEER == 0 || s.log.near(i, false).after("{\"k\":\"user\"").is_none() {
+            continue;
+        }
+        let Some((text, tail)) = words(&s.log, i, io) else { continue };
+        let again = (i + 1..s.log.len()).any(#[cold] |k| s.log.entries()[k].flags & log::PEER != 0 && words(&s.log, k, io).is_some_and(#[cold] |w| w.0 == text && w.1 == tail));
+        if !again {
+            s.notes.push(Note { words: Words::Here(text), tail, quiet: true, kept: true });
+        }
+    }
+}
