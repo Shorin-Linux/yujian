@@ -11,12 +11,13 @@ use std::time::{Duration, SystemTime};
 
 use crate::base::ev::{self, Event, Loop, Outside};
 use crate::base::opt::{Bad, Kind, Why, split};
+use crate::base::split::lean;
 use crate::base::wait::{Now, Wait};
 use crate::base::{disk, fsx, sys};
 use crate::core::acp::{Said, Update};
 use crate::core::conf::{self, Conf, Extra};
 use crate::core::tools::kit::{Call, Kit, Listed};
-use crate::core::{Core, SessionId as Session, edit, jobs, prompt};
+use crate::core::{Core, SessionId as Session, edit, jobs, prompt, route, shared};
 
 /// 哪里不对，一句英文。回合里出的错不在这里，在 [`Update::TurnEnd`] 里。
 #[derive(Debug)]
@@ -65,6 +66,8 @@ pub struct Setup {
     config: String,
     file: Option<PathBuf>,
     secrets: Vec<(String, String)>,
+    /// 公用的配置在哪两个目录里：用户的、发行版的；怎样读。读法放在这里，没有写 [`Setup::shared`] 的程序里就没有那段代码。
+    shared: Option<([Option<PathBuf>; 2], Gather)>,
     system: String,
     guide: String,
     shell: bool,
@@ -104,6 +107,20 @@ impl Setup {
     /// 叫 `name` 的密钥，同 `secrets.toml` 里的一行。编号也是 `name` 的那一家供应商就用它，配置里不用再写 `key`；写了的照写的。
     pub fn secret(mut self, name: &str, value: impl Into<String>) -> Setup {
         self.secrets.push((name.into(), value.into()));
+        self
+    }
+
+    /// 也用这台电脑上几个程序公用的配置：`/etc/yujian`，`~/.config/yujian`（写了 `XDG_CONFIG_HOME` 的在那里面），自己写的盖过它们。只收供应商、用哪个
+    /// 模型和思考强度；没有收下的见 [`Agent::notes`]。只有写了它，库才看 `HOME` 和 `XDG_CONFIG_HOME`。
+    pub fn shared(mut self) -> Setup {
+        self.shared = Some((fsx::shared_dirs(), gather));
+        self
+    }
+
+    /// 同 [`Setup::shared`]，两个目录由测试定。
+    #[cfg(test)]
+    fn shared_in(mut self, user: &Path, etc: &Path) -> Setup {
+        self.shared = Some(([Some(user.into()), Some(etc.into())], gather));
         self
     }
 
@@ -166,12 +183,22 @@ impl Setup {
 
     /// 开。配置里有一处写错、数据目录写不了、已经开着一个的，都在这里报；没有写模型、少了密钥的，说话的时候才报。
     pub fn open(self) -> Result<Agent, Error> {
-        let config = match &self.file {
+        let mut config = match &self.file {
             None => self.config,
             Some(path) => std::fs::read_to_string(path).or_else(|e| wrong(&["cannot read ", &path.to_string_lossy(), ": ", &e.to_string()]))?,
         };
         // 写在配置前面：后面又写了的算数。
-        let (mut texts, mut secrets) = (String::new(), String::new());
+        let (mut texts, mut secrets, mut notes, mut blame) = (String::new(), String::new(), Vec::new(), None);
+        if let Some((dirs, gather)) = &self.shared {
+            let why;
+            (texts, secrets, notes, why) = gather(dirs, &config, &self.secrets);
+            blame = Some(why);
+            // 编辑器加在开头的 BOM，接在后面就认不出了。
+            if config.starts_with('\u{feff}') {
+                config.remove(0);
+            }
+        }
+        let above = texts.matches('\n').count() + self.secrets.len();
         for (name, value) in &self.secrets {
             let (Some(name), Some(value)) = (edit::word(name), edit::quote(value)) else {
                 return wrong(&["a secret cannot have a line break or both kinds of quotes in it"]);
@@ -196,7 +223,10 @@ impl Setup {
             return wrong(&["only one Agent can be open in a process"]);
         }
         let only = Only;
-        prompt::rename(words);
+        // 单元测试在一个进程里一起跑，别的几条用着那里的名字。
+        if !cfg!(test) {
+            prompt::rename(words);
+        }
         let keeps = self.data.is_some();
         let memory = self.memory.filter(|_| keeps);
         // 相对的路径也要一直是同一个目录，宿主以后可能换当前目录。
@@ -218,7 +248,7 @@ impl Setup {
             },
         );
         if let Some(bad) = conf.bad.first() {
-            return Err(Error(mistake(bad, self.secrets.len() as u32)));
+            return Err(Error(mistake(bad, above as u32)));
         }
         // 有哪几件工具由宿主说了算，配置里写的预设不看。没有打开定时的不写它：会话记着这一串，变了就要重新记一行。
         let on = |on| if on { "true" } else { "false" };
@@ -233,7 +263,7 @@ impl Setup {
         if !lp.signals(&[]) {
             return wrong(&["cannot open a pipe: ", &fsx::strerror(fsx::errno())]);
         }
-        Ok(Agent { core, lp, events: Vec::new(), loading: Vec::new(), last: None, remote: Remote::default(), outside: None, kids: Vec::new(), keeps, _here: PhantomData, _only: only })
+        Ok(Agent { core, lp, events: Vec::new(), loading: Vec::new(), last: None, remote: Remote::default(), outside: None, kids: Vec::new(), keeps, blame, notes, _here: PhantomData, _only: only })
     }
 }
 
@@ -249,8 +279,48 @@ fn called(name: &str) -> Result<String, Error> {
     Ok(all.replace('\x01', &var).replace('\x02', name).replace('\x03', &name.to_ascii_lowercase().replace(' ', "-")))
 }
 
-/// 配置里写错的一处怎么说，`above` 是前面多写了几行。不说写的值：写错了位置的可能是密钥。
+/// 配置里写错的一处怎么说，`above` 是前面多写了几行。
 fn mistake(bad: &Bad, above: u32) -> String {
+    ["line ", &bad.line.saturating_sub(above).to_string(), " of the configuration: ", &reason(bad, &bad.key)].concat()
+}
+
+/// 照一个模型的配置，说话少了什么时是第几处造成的，见 [`shared::Shared::blame`]。和 `Gather` 一样不直接叫：没有写 [`Setup::shared`] 的程序里就没有它。
+type Blame = Box<dyn Fn(&route::Route) -> Option<usize>>;
+type Gather = fn(&[Option<PathBuf>; 2], &str, &[(String, String)]) -> (String, String, Vec<String>, Blame);
+
+/// 读公用的几份，和程序自己的合起来；没有收下的几处写成字。
+#[cold]
+fn gather([user, etc]: &[Option<PathBuf>; 2], own: &str, secrets: &[(String, String)]) -> (String, String, Vec<String>, Blame) {
+    let names: Vec<&str> = secrets.iter().map(|x| &*x.0).collect();
+    let files = [user, user, etc].map(Option::as_ref);
+    let path = |i: usize| files[i].map(|dir| dir.join(shared::FILES[i]));
+    let read = |i| path(i).map_or(Ok(String::new()), |p| fsx::text(&p));
+    let mut all = shared::merge(own, &names, [read(0), read(1), read(2)]);
+    let notes = all.notes.iter().map(|n| [&path(n.file).unwrap_or_default().to_string_lossy(), &*told(n)].concat()).collect();
+    (std::mem::take(&mut all.config), std::mem::take(&mut all.secrets), notes, Box::new(move |r| all.blame(r)))
+}
+
+/// 公用的配置里没有收下的一处怎么说，接在文件的路径后面。
+#[lean]
+fn told(note: &shared::Note) -> String {
+    let bad = &note.bad;
+    let line = bad.line.to_string();
+    let item = if bad.key.is_empty() && !matches!(bad.why, Why::Line) { "this" } else { &bad.key };
+    let why = match bad.why {
+        Why::File(0) => return ": not UTF-8 text".into(),
+        Why::File(fsx::ODD) => return ": not a regular file".into(),
+        Why::File(e) => return [": cannot read it: ", &fsx::strerror(e)].concat(),
+        Why::Say(shared::MORE) => "there are more problems from this line on, which are not listed".into(),
+        _ if note.file == 0 => "a secret must be name = \"key\", and the name can have only ASCII letters, digits and -_.".into(),
+        Why::Say(shared::ENV) => [item, " cannot come from an environment variable here; put the key in secrets.toml"].concat(),
+        Why::Unknown if !matches!(route::seg(&bad.key), ("providers", _)) => [item, " is not a setting that programs can share"].concat(),
+        _ => reason(bad, item),
+    };
+    [": line ", &line, ": ", &why].concat()
+}
+
+/// 不说写的值：写错了位置的可能是密钥。
+fn reason(bad: &Bad, item: &str) -> String {
     let (lo, hi);
     let why = match bad.why {
         Why::Unknown => [" is not a known setting", "", "", ""],
@@ -263,7 +333,7 @@ fn mistake(bad: &Bad, above: u32) -> String {
         }
         _ => [" has a value that is not allowed", "", "", ""],
     };
-    ["line ", &bad.line.saturating_sub(above).to_string(), " of the configuration: ", &bad.key, &why.concat()].concat()
+    [item, &*why.concat()].concat()
 }
 
 /// 一个开着的核心：几个会话，和它们的事件循环。
@@ -283,6 +353,9 @@ pub struct Agent {
     kids: Vec<Wait>,
     /// 给了数据目录。
     keeps: bool,
+    /// 公用的配置里没有收下的几处，和它们写成的字，一样多。
+    blame: Option<Blame>,
+    notes: Vec<String>,
     _here: PhantomData<*const ()>,
     /// 在最后：前面的都丢掉了，写盘的才都交了出去。
     _only: Only,
@@ -334,6 +407,24 @@ impl Agent {
         if self.has(chat) { self.core.id(chat) } else { "" }
     }
 
+    /// 新的会话用哪个模型（`供应商/模型`，没有写的是空的），和现在不能用的原因；能用的是 `None`。
+    pub fn model(&self) -> (&str, Option<Error>) {
+        (&self.core.way(None).model, self.lack(None))
+    }
+
+    /// 公用的配置（见 [`Setup::shared`]）里没有收下的几处，一处一句：哪个文件、第几行、哪一项、为什么。不写出值；整行读不懂的、`secrets.toml` 里的，哪一项
+    /// 也不写，那可能就是密钥。
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// 会话（没有给的是新的会话）的模型少了什么，发不了请求。是公用的配置里哪一处造成的，说那一处。
+    fn lack(&self, chat: Option<Session>) -> Option<Error> {
+        let lack = self.core.unready(chat);
+        let why = self.blame.as_ref().and_then(|f| f(self.core.way(chat))).map(|i| &self.notes[i]);
+        (!lack.is_empty()).then(|| Error(why.cloned().unwrap_or(lack)))
+    }
+
     /// 说一句话，马上回来；回答从 [`Agent::run`]、[`Agent::turn`] 里来。正在忙的，跟着它的下一次请求交给模型。
     pub fn ask(&mut self, chat: Session, text: &str) -> Result<(), Error> {
         if !self.has(chat) {
@@ -343,9 +434,10 @@ impl Agent {
             return wrong(&["the message is empty"]);
         }
         // 还没有读完的，它用哪个模型还不知道：少了什么在回合里报。
-        let lack = if self.core.loading(chat) { String::new() } else { self.core.unready(Some(chat)) };
-        if !lack.is_empty() {
-            return Err(Error(lack));
+        if !self.core.loading(chat)
+            && let Some(lack) = self.lack(Some(chat))
+        {
+            return Err(lack);
         }
         self.core.say(chat, Said { text: text.into(), ..Said::default() }, &mut self.lp);
         self.last = Some(chat);
@@ -513,3 +605,11 @@ impl Drop for Agent {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "agent_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "agent_random_tests.rs"]
+mod random_tests;

@@ -25,6 +25,8 @@ pub mod prompt;
 mod recent;
 pub mod route;
 mod session;
+#[cfg(feature = "agent")]
+pub mod shared;
 pub mod tier;
 pub(crate) mod tools;
 

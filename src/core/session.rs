@@ -2126,6 +2126,12 @@ impl Core {
         s.map_or(&self.conf.route, |s| self.route(s)).unready()
     }
 
+    /// 会话的模型（没有给会话的是默认的）照配置找出来的那一份。
+    #[cfg(feature = "agent")]
+    pub(crate) fn way(&self, s: Option<SessionId>) -> &Route {
+        s.map_or(&self.conf.route, |s| self.route(s))
+    }
+
     /// 配置里写着关掉思考，会话的模型却关不掉；说过一次就不算了，换了模型、改了配置重新算。
     pub fn still_thinks(&self, s: SessionId) -> bool {
         self.route(s).still_thinks.take()

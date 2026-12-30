@@ -271,6 +271,43 @@ pub fn start(path: &Path, most: u64) -> Vec<u8> {
     buf
 }
 
+/// 几个程序公用的文件放在哪：用户的（不知道家目录在哪的没有），发行版的。写成不是绝对路径的当没有写，不能变成当前目录里的。
+#[cfg(feature = "agent")]
+#[cold]
+pub fn shared_dirs() -> [Option<PathBuf>; 2] {
+    let whole = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    let home = whole(std::env::var_os("XDG_CONFIG_HOME")).or_else(|| Some(whole(std::env::var_os("HOME"))?.join(".config")));
+    [home.map(|p| p.join("yujian")), Some("/etc/yujian".into())]
+}
+
+#[cfg(feature = "agent")]
+pub const ODD: i32 = libc::EINVAL;
+
+/// 一个文件整个的字，没有的是空的；读不出来的交回错误号：不是普通文件的（管道会一直等）是 [`ODD`]，大过 64 KB 的是 `EFBIG`，不是字的是 0。
+#[cfg(feature = "agent")]
+#[lean]
+pub fn text(path: &Path) -> Result<String, i32> {
+    const MOST: u64 = 64 << 10;
+    let no = |e: std::io::Error| e.raw_os_error().unwrap_or(0);
+    let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+        // 链接指着的没有了，和从来没有这个文件不一样：人写过。
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) && path.symlink_metadata().is_err() => return Ok(String::new()),
+        f => f.map_err(no)?,
+    };
+    let about = f.metadata().map_err(no)?;
+    if !about.is_file() {
+        return Err(ODD);
+    }
+    // 照大小留好，一次就读完。
+    let mut all = Vec::with_capacity(about.len().min(MOST) as usize + 1);
+    // 读的时候还在变长的，也到这里为止。先看大小：在一个字中间截断的，不是字写错了。
+    f.take(MOST + 1).read_to_end(&mut all).map_err(no)?;
+    if all.len() as u64 > MOST {
+        return Err(libc::EFBIG);
+    }
+    String::from_utf8(all).ok().filter(|t| !t.contains('\0')).ok_or(0)
+}
+
 /// `path` 是一个有执行权限的文件；是链接的，看它指着的。
 #[cold]
 #[allow(dead_code)] // 同 `edit`

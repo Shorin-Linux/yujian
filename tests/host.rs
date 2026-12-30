@@ -362,6 +362,52 @@ alone! {
         assert_eq!(answers(&fake.seen()[1]), [r"cannot read sensor 987654: No such file or directory (os error 2)\n", r"`zone` must be a whole number, from 0\n"]);
     }
 
+    /// 公用的配置：库自己找到用户的那个目录。`XDG_CONFIG_HOME` 在前；没有、空的、不是绝对路径的都当没有写，不读当前目录里的。没有叫它的，什么都不看。
+    fn the_shared_configuration_is_found_from_the_environment(dir) {
+        let fake = serve(|_| says("好"));
+        for (at, model) in [("home/.config/yujian", "家"), ("xdg/yujian", "别处"), ("yujian", "当前"), (".config/yujian", "当前")] {
+            std::fs::create_dir_all(dir.join(at)).unwrap();
+            std::fs::write(dir.join(at).join("config.toml"), format!("models.chat = \"p/{model}\"\nproviders.p.base_url = \"http://127.0.0.1:{}/v1\"\n", fake.port)).unwrap();
+            std::fs::write(dir.join(at).join("secrets.toml"), "p = \"k-shared\"\n").unwrap();
+        }
+        std::env::set_current_dir(dir).unwrap();
+        let (home, xdg) = (dir.join("home"), dir.join("xdg"));
+        let (home, xdg) = (home.to_str().unwrap(), xdg.to_str().unwrap());
+        for (h, x, want) in [
+            (Some(home), None, "p/家"), (Some(home), Some(""), "p/家"), (Some(home), Some("xdg"), "p/家"), (Some(home), Some(xdg), "p/别处"), (None, Some(xdg), "p/别处"),
+            (None, None, ""), (Some(""), Some(""), ""), (Some("home"), Some("."), ""), (Some("."), None, ""),
+        ] {
+            for (name, v) in [("HOME", h), ("XDG_CONFIG_HOME", x)] {
+                // SAFETY: 这个进程只跑这一条，库开着的时候不改。
+                unsafe { v.map_or_else(|| std::env::remove_var(name), |v| std::env::set_var(name, v)) };
+            }
+            let agent = Agent::new().shared().open().unwrap();
+            assert_eq!((agent.model().0, agent.model().1.is_none(), agent.notes().len()), (want, !want.is_empty(), 0), "{h:?} {x:?}");
+            drop(agent);
+            let agent = Agent::new().open().unwrap();
+            assert_eq!(agent.model().1.unwrap().to_string(), "no model is set; in config.toml, set models.chat");
+        }
+        assert!(fake.seen().is_empty());
+    }
+
+    /// `examples/shared.rs`：只有公用的配置就能说话，忽略了什么、为什么用不了都说得出来。
+    fn the_example_with_the_shared_configuration_answers(dir) {
+        let (fake, at) = (serve(|_| says("你好😀")), dir.join(".config/yujian"));
+        std::fs::create_dir_all(&at).unwrap();
+        let run = |config: &str| {
+            std::fs::write(at.join("config.toml"), format!("models.chat = \"p/m\"\nproviders.p.base_url = \"http://127.0.0.1:{}/v1\"\n{config}", fake.port)).unwrap();
+            let mut run = std::process::Command::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/../debug/examples/shared"));
+            let out = run.arg("在吗").env_clear().env("HOME", dir).current_dir(dir).output().unwrap();
+            (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap().replace(at.to_str().unwrap(), ""))
+        };
+        std::fs::write(at.join("secrets.toml"), "p = \"k-shared\"\n").unwrap();
+        assert_eq!(run("effrot = \"low\"\n"), (Some(0), "你好😀\n".into(), "ignored: /config.toml: line 3: effrot is not a setting that programs can share\n".into()));
+        assert!(fake.seen()[0].contains("Bearer k-shared\r\n"));
+        let (code, said, err) = run("providers.p.driver = \"x\"\n");
+        assert_eq!((code, &*said, fake.seen().len()), (Some(1), "", 1));
+        assert!(err.contains("cannot use the model") && err.contains("line 3: providers.p.driver has a value that is not allowed"), "{err}");
+    }
+
     /// 保存下来的会话，下一次打开接着说；有哪几件工具照这一次开着的。
     fn a_session_goes_on_after_it_is_opened_again(dir) {
         let (fake, data) = (serve(|n| says(["一", "二", "三"][n])), dir.join("data"));
