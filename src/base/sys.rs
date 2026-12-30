@@ -833,7 +833,7 @@ pub type Apart<'a> = (&'a CStr, [RawFd; 3]);
 #[optimize(size)]
 pub fn spawn(prog: &CStr, args: &[&CStr], keep: &dyn Fn(&[u8]) -> bool, set: &[&CStr], apart: Option<Apart>) -> Result<Child, i32> {
     let mut vars: Vec<&CStr> = Vec::new();
-    // SAFETY: environ 是以空指针收尾的表，各项以 NUL 结尾；换它的和这里是同一个线程，写盘线程不碰它。
+    // SAFETY: environ 是以空指针收尾的表，各项以 NUL 结尾；换它的和这里是同一个线程，写盘线程不碰它，别的线程上用 [`spawn_with`]。
     unsafe {
         let mut p = environ;
         while !p.is_null() && !(*p).is_null() {
@@ -845,6 +845,13 @@ pub fn spawn(prog: &CStr, args: &[&CStr], keep: &dyn Fn(&[u8]) -> bool, set: &[&
         }
     }
     set.iter().filter(|var| !var.is_empty()).for_each(|var| put_var(&mut vars, var));
+    spawn_with(prog, args, &vars, apart)
+}
+
+/// 同 [`spawn`]，环境只有 `vars` 里的几条。不看本进程的那张表，所以别的线程上也能用：主线程可能正在换它（[`super::door::take_over`]）。
+#[cfg_attr(not(target_os = "macos"), inline(always))]
+#[optimize(size)]
+pub fn spawn_with(prog: &CStr, args: &[&CStr], vars: &[&CStr], apart: Option<Apart>) -> Result<Child, i32> {
     let end = core::iter::once(core::ptr::null());
     let argv: Vec<*const libc::c_char> = core::iter::once(prog).chain(args.iter().copied()).map(CStr::as_ptr).chain(end.clone()).collect();
     let envp: Vec<*const libc::c_char> = vars.iter().map(|v| v.as_ptr()).chain(end).collect();
@@ -1111,6 +1118,38 @@ pub fn listen(dir: &Path) -> Fd {
     -1
 }
 
+/// 连 `at` 被拒绝了，看是排满了还是没有人在听：macOS 上两种报的一样，等不等都当场报（xnu `bsd/kern/uipc_usrreq.c` 的 `unp_connect`）。拿另一种套接字
+/// 再连一次就分得开：内核先看两头是不是同一种，再看有没有人在听，报种类不对的就是有人开着，也不占排队的位子。绑了还没有开始听的、内核的内存到了
+/// 上限而排不进去的，也这样报：过一会儿都会好，当成排满了正合适。
+///
+/// 排满了的照 Linux 办：不等的报 `EAGAIN`；`wait` 的一直连到有空位，或者没有人了为止，人随时可以中断。空出位子来系统不说，只能隔一会儿再试。
+/// 别的结果（描述符用完了，开不出来的也是）都不算有人，错误号还是原来的。
+#[cfg(target_os = "macos")]
+#[cold]
+#[inline(never)]
+fn refused(fd: Fd, at: &libc::sockaddr_un, wait: bool) -> i32 {
+    let try_on = |fd| {
+        // SAFETY: at 是一个完整的地址，长度如实给出。
+        unsafe { libc::connect(fd, (&raw const *at).cast(), core::mem::size_of_val(at) as _) }
+    };
+    while fsx::errno() == libc::ECONNREFUSED {
+        // SAFETY: 只开一个套接字，开成了的归这里关。
+        let other = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        let full = other >= 0 && try_on(other) < 0 && fsx::errno() == libc::EPROTOTYPE;
+        if other >= 0 {
+            close(other);
+        }
+        if !full || !wait {
+            return fsx::fail(if full { EAGAIN } else { libc::ECONNREFUSED }) as i32;
+        }
+        ready(-1, false, 30);
+        if try_on(fd) == 0 {
+            return 0;
+        }
+    }
+    -1
+}
+
 /// 连上 `dir` 里的套接字。`wait` 是 false 的不等：对方那里排满了的报 `WouldBlock`。
 #[lean]
 pub fn dial(dir: &Path, wait: bool) -> std::io::Result<Pipe> {
@@ -1121,6 +1160,8 @@ pub fn dial(dir: &Path, wait: bool) -> std::io::Result<Pipe> {
     unsafe {
         let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | if wait { 0 } else { libc::SOCK_NONBLOCK }, 0);
         let rc = libc::connect(fd, (&raw const at).cast(), core::mem::size_of_val(&at) as _);
+        #[cfg(target_os = "macos")]
+        let rc = if rc == 0 { 0 } else { refused(fd, &at, wait) };
         // 先看为什么，再关：没有开成的关不了，错误号会换掉。
         let e = std::io::Error::last_os_error();
         let line = (fd >= 0).then(|| own(fd));
@@ -1830,6 +1871,27 @@ mod tests {
         for (shut, got) in all {
             assert_eq!(got, (Ok(("out\nerr\n".into(), Some(0))), Some(libc::ENOENT), Some(libc::ENOENT)), "{shut:03b}");
         }
+    }
+
+    /// 起自己去问系统的那一份，不看本进程的环境：它在解析的线程上起，主线程可能正在换那张表。表的地址写成一个读不得的，看一眼就崩。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn asking_the_system_does_not_look_at_our_environment() {
+        use super::super::roots;
+        if !alone("asking_the_system_does_not_look_at_our_environment") {
+            return;
+        }
+        // 起来的还是这个测试程序，不认得这个参数，说一句就退出。
+        assert!(!roots::attend(c"--no-such-option"));
+        // SAFETY: 这个进程里只有这一条测试，换回来以前没有别的看它。
+        let child = unsafe {
+            let was = environ;
+            environ = core::ptr::without_provenance(8);
+            let child = roots::again(&[c"x"], [0; 3]);
+            environ = was;
+            child
+        };
+        assert!(child.unwrap().wait(0).is_some_and(|how| !how.success()));
     }
 
     /// 信号密集地来、别的线程不停地分配，几条线一起起命令：都起得来，错误号都对，什么都不留。

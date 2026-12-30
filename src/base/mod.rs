@@ -11,6 +11,8 @@ pub mod json;
 pub mod keys;
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(target_os = "macos")]
+pub mod names;
 pub mod opt;
 #[cfg(any(test, feature = "testing"))]
 pub mod peek;

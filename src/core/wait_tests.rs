@@ -1,5 +1,5 @@
 //! 发了消息等回答（`send_message --wait`）：等着的命令是真的另起的进程，办法同 `mail_tests.rs`。它的两种输出在这里合在一起，分开的在 `tools/pty-drive.py`。
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -298,6 +298,64 @@ fn a_waiter_that_leaves_is_let_go_and_a_closed_session_gets_nothing() {
     assert_eq!(r.outcome(child), format!("{to} is open in an older version of this program that cannot report the answer. The message was not sent.\n退出 1\n"));
     old.join().unwrap();
     assert!(!dir.join(door::INBOX).exists() || std::fs::read_dir(dir.join(door::INBOX)).unwrap().next().is_none());
+}
+
+/// 对方停着，门前排满了：等回答的、会话自己的命令都等着，不当成没有开着，它转起来就答。等着的时候它关了，说没有开着，什么都不投；
+/// 不等的已经存下，再打开时读到，只有一封。
+#[test]
+fn a_full_door_is_waited_at_until_there_is_room_or_nobody() {
+    let fake = model();
+    let mut r = rig("w-crowd", &fake, false);
+    let s = r.chat("你好");
+    let (id, to) = (r.core.id(s).to_owned(), r.short(s));
+    let dir = r.dir.join("data/sessions").join(&id);
+    let crowd = || {
+        let mut held = Vec::new();
+        let why = loop {
+            match sys::dial(&dir, false) {
+                Ok(line) if held.len() < 1000 => held.push(line),
+                got => break got.err().map(|e| e.kind()),
+            }
+        };
+        assert!(why == Some(ErrorKind::WouldBlock) && held.len() > 8, "{why:?} {}", held.len());
+        held
+    };
+    let wait = format!("tool send_message {to} 甲：好 --wait; echo \"退出 $?\"");
+    let held = crowd();
+    let mut child = r.tool(&wait);
+    let own = std::thread::spawn({
+        let dir = dir.clone();
+        move || door::ask(&dir, "_yujian/tools", "{}")
+    });
+    // 够它们起来、连一次的了；还没有连的，后面照样等得到。
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none() && !own.is_finished(), "不等就走了");
+    drop(held);
+    assert_eq!(r.outcome(child), format!("{}好了，结尾是中文\n退出 0\n", sent(&to, false)));
+    while !own.is_finished() {
+        r.idle_for(5);
+    }
+    assert!(own.join().unwrap().is_some() && r.mail(s).len() == 1);
+
+    let held = crowd();
+    let mut child = r.tool(&wait);
+    let mut now = r.tool(&format!("tool send_message {to} 乙：好"));
+    assert!(now.wait().unwrap().success(), "排满了也不等");
+    let mut said = String::new();
+    now.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+    assert_eq!(said, sent(&to, false));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none(), "不等就走了");
+    r.restart();
+    disk::wait();
+    assert_eq!(r.outcome(child), format!("{to} is not open. The message was not sent. To continue the session from here: testhost ask --resume {to}\n退出 1\n"));
+    drop(held);
+    assert_eq!(std::fs::read_dir(dir.join(door::INBOX)).unwrap().count(), 1);
+    r.lp = Loop::new();
+    assert!(r.lp.signals(&[sys::SIGCHLD]));
+    let s = r.core.load_session(&id, &mut r.lp).unwrap();
+    r.arrived(s, 2);
+    assert!(r.mail(s)[1].2.contains("乙：好") && r.inbox(s).is_empty());
 }
 
 /// 答完了，等的那一头还没有读回来，会话就被删了：说删掉了，不说日志被改过。

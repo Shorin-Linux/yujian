@@ -251,6 +251,20 @@ fn stopping_and_sending_again_does_not_pile_up_threads() {
     }
 }
 
+/// 十个会话同时问同一个名字，超过了一次至多几条线程的，等前面的退了再问，都问得到。走的是真的系统服务。
+#[cfg(target_os = "macos")]
+#[test]
+fn ten_sessions_ask_the_system_service_at_the_same_time() {
+    let fake = always(text_reply("到了😀"));
+    let mut r = rig("s-names-ten", &fake, false);
+    r.core.conf.route_mut().url = at("model.localhost", fake.port);
+    let all: Vec<_> = (0..10).map(|_| r.new_session()).collect();
+    all.iter().for_each(|&s| r.core.prompt(s, "在吗", &mut r.lp));
+    r.pump(|seen| seen.iter().filter(|l| l.ends_with(" end EndTurn -")).count() == 10);
+    assert!(retries(&r.seen).is_empty() && fake.bodies().len() == 10);
+    all_gone();
+}
+
 /// 解析不出来的：说法、重试的次数和以前一样；重试时解析得出来了就好了。真的解析器也走一遍。
 #[test]
 fn a_name_that_does_not_resolve_is_retried_like_a_refused_connection() {

@@ -334,6 +334,7 @@ pub fn ring(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::sys::{EAGAIN, ready};
 
     /// 没有地方放的、路径太长的都开不了。
     #[test]
@@ -369,6 +370,12 @@ mod tests {
         let full = (0..10_000).map(|_| offer(raw(&here), &mut [b'x'; 100], raw(&near))).find(|s| !matches!(s, Sent::All | Sent::Part));
         assert_eq!(full, Some(Sent::Full), "{}", fsx::errno());
         drop(there);
+        // 别的测试正在起子进程的话，那个子进程换成新程序以前手里也有一份：读到头，才是都关了。头前面可能还有收下时回的字节；`pass` 把它设成了不等的。
+        while {
+            ready(raw(&here), false, -1);
+            let n = read(raw(&here), &mut buf);
+            n > 0 || n < 0 && fsx::errno() == EAGAIN
+        } {}
         assert_eq!(offer(raw(&here), &mut [1], raw(&near)), Sent::Gone);
         let (here, there) = two();
         drop(there);

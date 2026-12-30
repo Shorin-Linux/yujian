@@ -20,6 +20,8 @@ use std::sync::{Arc, OnceLock};
 use super::mac as libc;
 #[cfg(target_os = "macos")]
 use super::split::boot;
+#[cfg(target_os = "macos")]
+use super::names;
 use super::split::lean;
 use super::{door, ev, fmt, sys};
 
@@ -41,25 +43,62 @@ const FRESH_MS: u64 = 10 * 60_000;
 #[cfg(target_os = "macos")]
 static WORD: OnceLock<&'static CStr> = OnceLock::new();
 
-/// [`super::guard::attend`] 的一部分：[`ask`] 起的（没有环境变量，参数是 `word` 和 [`ASK`]）去问，问完交回真，该退出了；别的记下 `word`。
+/// [`super::guard::attend`] 的一部分：[`again`] 起的（没有环境变量，参数是 `word`、问什么）去问，问完交回真，该退出了；别的记下 `word`。
 #[cfg(target_os = "macos")]
 #[boot]
 pub fn attend(word: &'static CStr) -> bool {
-    // SAFETY: 同那里；往前数第三格要先看第二格是不是。
-    unsafe {
-        let env = sys::environ;
-        let last = |n: usize| !(*env.sub(n)).is_null() && CStr::from_ptr(*env.sub(n)) == if n == 2 { ASK } else { word };
-        if !(*env).is_null() || !last(2) || !last(3) {
+    // SAFETY: 参数和环境变量是系统起它的时候放好的，一直在。
+    let args: Vec<&CStr> = unsafe {
+        let all = core::slice::from_raw_parts(*libc::_NSGetArgv(), *libc::_NSGetArgc() as usize);
+        if (*sys::environ).is_null() { all.iter().skip(1).map(|&a| CStr::from_ptr(a)).collect() } else { Vec::new() }
+    };
+    let all = match wanted(&args, word) {
+        Some(Want::Roots) => {
+            // 框架自己往标准错误上写的不要。
+            // SAFETY: 都是自己这个进程的描述符。
+            unsafe { libc::dup2(sys::STDIN, sys::STDERR) };
+            sys::alarm(LIFE_S);
+            gather(on::trusted).unwrap_or_else(|silent| if silent { SILENT.to_vec() } else { Vec::new() })
+        }
+        Some(Want::Names(host)) => names::answer(host),
+        None => {
             _ = WORD.set(word);
             return false;
         }
-        // 框架自己往标准错误上写的不要。
-        libc::dup2(sys::STDIN, sys::STDERR);
-        sys::alarm(LIFE_S);
-    }
-    let all = gather(on::trusted).unwrap_or_else(|silent| if silent { SILENT.to_vec() } else { Vec::new() });
+    };
     sys::write_all(sys::STDOUT, &all);
     true
+}
+
+/// 起来的那一份去问什么：信任哪些根证书，或者一个名字的地址。
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+enum Want<'a> {
+    Roots,
+    Names(&'a CStr),
+}
+
+/// 照参数（不算程序名）认。多一个、少一个、不认得的都不是：往下当平常的命令行，那里也不认得 `word`，说一句就退出，退出码不是 0，起它的那边当作没有问到。
+#[cfg(target_os = "macos")]
+fn wanted<'a>(args: &[&'a CStr], word: &CStr) -> Option<Want<'a>> {
+    match *args {
+        [w, ask] if w == word && ask == ASK => Some(Want::Roots),
+        [w, ask, host] if w == word && ask == names::ASK => Some(Want::Names(host)),
+        _ => None,
+    }
+}
+
+/// 起它的时候给的参数，[`wanted`] 认的就是它。
+#[cfg(target_os = "macos")]
+fn call<'a>(word: &'a CStr, ask: &[&'a CStr]) -> Vec<&'a CStr> {
+    [&[word], ask].concat()
+}
+
+/// 再起一份本程序去问系统：参数是程序认得的那个和 `ask`，环境是空的，标准流接 `to` 里的三个。哪条线程上都能叫。
+#[cfg(target_os = "macos")]
+#[lean]
+pub fn again(ask: &[&CStr], to: [sys::Fd; 3]) -> Option<sys::Child> {
+    sys::spawn_with(&sys::own_exe(), &call(WORD.get()?, ask), &[], Some((c"/", to))).ok()
 }
 
 /// 起来的那一份写它，说的是服务不答话：再在本进程里问一次也一样。
@@ -152,7 +191,7 @@ impl Asked {
 pub fn ask() -> Arc<Asked> {
     use std::os::fd::AsRawFd;
     let file = super::fsx::nameless(std::path::Path::new("")).ok();
-    let child = WORD.get().zip(file.as_ref()).and_then(|(word, file)| sys::spawn(&sys::own_exe(), &[word, ASK], &#[cold] |_| false, &[], Some((c"/", [0, file.as_raw_fd(), file.as_raw_fd()]))).ok());
+    let child = file.as_ref().and_then(|file| again(&[ASK], [0, file.as_raw_fd(), file.as_raw_fd()]));
     begin(child.zip(file), WAIT_MS, on::trusted)
 }
 

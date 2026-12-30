@@ -199,6 +199,27 @@ fn an_answer_in_doubt_is_not_used_again() {
     assert!(!asked.good() && asked.now() == Now::Done);
 }
 
+/// 起自己的时候给的参数，起来的那一份认得出是问证书还是问域名，不会认错；残缺的、多了的、别的程序的参数都不认，照平常的命令行往下走。
+/// 要解析的名字是人写的，和我们自己的几个字一样也不混。
+#[cfg(target_os = "macos")]
+#[test]
+fn the_other_copy_knows_what_it_was_started_for() {
+    const WORD: &CStr = c"--guard";
+    let of = |ask: &[&'static CStr]| wanted(&call(WORD, ask), WORD);
+    assert_eq!(call(WORD, &[ASK]), [WORD, c"roots"]);
+    assert_eq!(call(WORD, &[names::ASK, c"a.example"]), [WORD, c"names", c"a.example"]);
+    assert_eq!(of(&[ASK]), Some(Want::Roots));
+    for host in [c"a.example", c"\u{6a21}\u{578b}.localhost", ASK, names::ASK, WORD, c""] {
+        assert_eq!(of(&[names::ASK, host]), Some(Want::Names(host)));
+    }
+    for wrong in [&[][..], &[names::ASK], &[ASK, c"a.example"], &[names::ASK, c"a", c"b"], &[c"Roots"], &[c"other", c"a.example"]] {
+        assert_eq!(of(wrong), None, "{wrong:?}");
+    }
+    for args in [&[][..], &[ASK], &[names::ASK, c"a"], &[c"--guards", ASK], &[ASK, WORD]] {
+        assert_eq!(wanted(args, WORD), None, "{args:?}");
+    }
+}
+
 /// 真的系统框架在另一条线程上也打得开（测试的程序没有写入口，走的是在本进程里问的那条路）。圈起来的测试里管证书的服务问不到，
 /// 问到几张不作数，只要不崩溃。
 #[cfg(target_os = "macos")]

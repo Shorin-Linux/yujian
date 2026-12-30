@@ -413,6 +413,23 @@ fn fifty_at_once_all_arrive_in_order() {
     assert_eq!(r.outside(&format!("tool send_message {to} 又能收了")), format!("Message sent to {to}.\n"));
 }
 
+/// 收信的停着，来敲门的比排得下的多：没有排上的也算有人应，它照样是开着的；转起来以后，一封不漏、不重，照先后都读到。
+#[test]
+fn more_knocks_than_the_queue_holds_lose_no_message() {
+    let fake = runner();
+    let mut r = rig("m-crowd", &fake, false);
+    let s = r.chat("你好");
+    let dir = r.home(s);
+    let all: Vec<String> = (0..150).map(|i| format!("第 {i} 封😀")).collect();
+    for text in &all {
+        assert!(door::post(&dir, &letter(text)).unwrap().1, "{text}");
+    }
+    assert!(door::state(&dir) == State::Idle && !door::leaving(&dir));
+    r.arrived(s, all.len());
+    assert_eq!(r.mail(s).into_iter().map(|m| m.2).collect::<Vec<_>>(), all.iter().map(|t| wrapped("bbccddee", t)).collect::<Vec<_>>());
+    assert!(r.inbox(s).is_empty() && r.turns_ended() == 2);
+}
+
 /// 上一个程序是被杀掉的，留下了旧套接字；会话的目录很长。都照样开得了门、送得到信。
 #[test]
 fn an_old_socket_and_a_long_path_are_no_trouble() {

@@ -2,6 +2,8 @@
 //!
 //! 那条线程只做三件事：解析，把地址放进问的人的那一份 [`Lookup`]，叫醒事件循环（[`ev::poke`]）。一次请求一份，所以结果不会交给另一次；
 //! 问的人走了（被打断、被掐断），线程手里的是最后一份，解析完一起放掉。等多久由系统的解析器定。
+//!
+//! macOS 上的问法不同，见 `base/names.rs`：线程手里的那一份不算数，问的人走了它马上就知道，不等解析完。
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -24,12 +26,22 @@ pub struct Lookup {
     /// 同时解析的至多几条线程：域名服务器不回话时连着打断、再发，线程不会越堆越多。满了的等前面的退一条。
     most: u32,
     found: Mutex<Option<Addrs>>,
+    /// 问的人手里的那一头管道，跟着这一份放掉，见 [`run`]。
+    #[cfg(target_os = "macos")]
+    here: std::sync::OnceLock<sys::Pipe>,
 }
 
 impl Lookup {
     /// 开始解析。好了会叫醒事件循环（[`ev::LANDED`]）。
     pub fn new(host: &str, port: u16, most: u32) -> Arc<Lookup> {
-        let l = Arc::new(Lookup { host: host.into(), port, most, found: Mutex::new(None) });
+        let l = Arc::new(Lookup {
+            host: host.into(),
+            port,
+            most,
+            found: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            here: Default::default(),
+        });
         l.start();
         l
     }
@@ -39,7 +51,10 @@ impl Lookup {
             return;
         }
         LIVE.fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(target_os = "macos"))]
         let mine = Arc::into_raw(self.clone()).cast_mut().cast();
+        #[cfg(target_os = "macos")]
+        let mine = Arc::downgrade(self).into_raw().cast_mut().cast();
         if !sys::thread(run, mine, STACK) {
             // 起不了线程：就地解析。
             run(mine);
@@ -50,13 +65,15 @@ impl Lookup {
     pub fn found(self: &Arc<Self>) -> MutexGuard<'_, Option<Addrs>> {
         let get = || self.found.lock().unwrap_or_else(PoisonError::into_inner);
         // 线程放好了才松手，所以先看有没有线程在做：没有、又没好的，是前面满了还没起。
-        if Arc::strong_count(self) == 1 && get().is_none() {
+        let left = if cfg!(target_os = "macos") { Arc::weak_count(self) == 0 } else { Arc::strong_count(self) == 1 };
+        if left && get().is_none() {
             self.start();
         }
         get()
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 extern "C" fn run(mine: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     // SAFETY: [`Lookup::start`] 交来的那一份，只收这一次。
     let l = unsafe { Arc::from_raw(mine.cast_const().cast::<Lookup>()) };
@@ -68,10 +85,34 @@ extern "C" fn run(mine: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     core::ptr::null_mut()
 }
 
-fn resolve(host: &str, port: u16) -> Addrs {
+#[cfg(target_os = "macos")]
+extern "C" fn run(mine: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    // SAFETY: [`Lookup::start`] 交来的那一份，只收这一次。
+    let l = unsafe { std::sync::Weak::from_raw(mine.cast_const().cast::<Lookup>()) };
+    let job = l.upgrade().and_then(|l| {
+        let (stop, here) = crate::base::names::pipe()?;
+        _ = l.here.set(here);
+        Some((l.host.clone(), l.port, stop))
+    });
+    let addrs = job.map(|(host, port, stop)| resolve(&host, port, &stop)).unwrap_or_default();
+    if let Some(l) = l.upgrade() {
+        *l.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(addrs);
+    }
+    drop(l);
+    LIVE.fetch_sub(1, Ordering::Relaxed);
+    ev::poke();
+    core::ptr::null_mut()
+}
+
+/// macOS 上正好写 `localhost` 的，系统不载入那一串框架，照旧就地问。
+fn resolve(host: &str, port: u16, #[cfg(target_os = "macos")] stop: &sys::Pipe) -> Addrs {
     #[cfg(test)]
     if let Some(addrs) = fake::find(host, port) {
         return addrs;
+    }
+    #[cfg(target_os = "macos")]
+    if host != "localhost" {
+        return crate::base::names::find(host, port, stop).into_iter();
     }
     (host, port).to_socket_addrs().unwrap_or_default()
 }
@@ -111,7 +152,9 @@ pub mod fake {
 
     /// 已经解析出来的一串，没有线程。
     pub fn known(addrs: Addrs) -> Arc<Lookup> {
-        Arc::new(Lookup { host: "已经有了".into(), port: 0, most: 0, found: Mutex::new(Some(addrs)) })
+        let l = Lookup::new("已经有了", 0, 0);
+        *l.found.lock().unwrap() = Some(addrs);
+        l
     }
 
     /// 问过几次。
