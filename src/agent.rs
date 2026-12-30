@@ -470,7 +470,13 @@ impl Agent {
 
     /// 被打断、出了错的那一轮里没有交给模型的话，取走；没有的是空的。
     pub fn unsent(&mut self, chat: Session) -> String {
-        if self.has(chat) { self.core.take_back(chat).text } else { String::new() }
+        let mut all = Said::default();
+        if self.has(chat) {
+            for s in self.core.take_back(chat) {
+                all.add(s);
+            }
+        }
+        all.text
     }
 
     /// 能交给别的线程的一份，见 [`Remote`]。

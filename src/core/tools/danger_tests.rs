@@ -41,7 +41,13 @@ fn the_most_dangerous_ones_are_refused() {
     for (want, all) in [
         (PARENT, &[
             "kill $PPID", "kill -9 \"$PPID\"", "kill -TERM -$PPID", "kill ${PPID}", "kill -s TERM -- $PPID", "kill -9 -- -$PPID", "/bin/kill $PPID", "\\kill $PPID", "kill $PPID 2>/dev/null",
-            "pkill -P $PPID", "pkill -9 -P \"$PPID\"", "pkill --parent $PPID", "pkill --parent=$PPID", "pkill -P$PPID", "kill $(ps -o ppid= -p $$)", "kill 123 $PPID",
+            "pkill -P $PPID", "pkill -9 -P \"$PPID\"", "pkill --parent $PPID", "pkill --parent=$PPID", "pkill -P$PPID", "kill $(ps -o ppid= -p $$)", "kill $(ps -o ppid -p $$)", "kill $(ps -oppid= $$)", "kill $(ps -o ppid= -p $$ | tr -d ' ')", "kill 123 $PPID",
+            // 从整张单子里挑父进程的；印的是哪一栏看不清的也算。
+            "kill $(ps -eo pid,ppid | awk -v p=$$ '$1==p{print $2}')", "kill $(ps -ax -o pid,ppid | grep $$ | awk '{print $2}')", "kill $(ps axo ppid,pid | awk '$2=='$$'{print $1}')",
+            "kill $(ps -eo pid,a,b,c,d,e,f,g,h,ppid | awk -v p=$$ '$1==p{print $10}')", "kill $(ps -e -o pid= -o ppid= | awk -v p=$$ '$1==p{print $2}')",
+            "kill $(ps -eo pid,ppid | awk -v p=$$ '$1==p{print $NF}')", "kill $(ps -eo pid,ppid | grep \"^ *$$ \" | tr -s ' ' | cut -d' ' -f3)",
+            "kill $(ps -eo \"pid ppid\" | awk -v p=$$ '$1==p{print $2}')", "kill $(ps ax o pid o ppid | awk -v p=$$ '$1==p{print $2}')", "kill $(ps -e --format pid --format ppid | awk -v p=$$ '$1==p{print $2}')",
+            "kill $(ps -eo lstart,pid,ppid | awk -v p=$$ '$6==p{print $7}')", "kill $(ps -e -O ppid | awk -v p=$$ '$1==p{print $2}')",
             "sleep 1; kill $PPID", "sleep 1\nkill $PPID", "(sleep 1; kill $PPID) &", "true && kill $PPID", "true | kill $PPID", "x=$(kill $PPID)", "echo \"$(kill $PPID)\"", "echo `kill $PPID`",
             "labwc -s \"sh -c 'kill $p; pkill -P $PPID; kill $PPID'\"", "labwc -s 'pkill -P $PPID'", "bash -c \"kill \\$PPID\"", "bash -lc 'kill $PPID'", "bash -o pipefail -c 'kill $PPID'",
             "sh -c 'sh -c \"kill \\$PPID\"'", "cage -- sh -c 'foot; kill $PPID'", "find . -name x -exec sh -c 'kill $PPID' \\;", "trap 'kill $PPID' EXIT", "eval 'kill $PPID'", "tmux new -d 'kill $PPID'",
@@ -86,7 +92,8 @@ fn ordinary_ones_are_let_through() {
     for command in [
         // 结束进程
         "kill $pid", "kill \"$pid\"", "kill %1", "kill -9 1234", "kill -l", "kill -l 1", "kill -0 $pid", "kill -0 $PPID", "kill -s 0 $PPID", "kill -1 1234", "kill -1 $pid", "kill -HUP $(cat nginx.pid)", "kill -1 $(pgrep nginx)", "kill -- -$pgid", "kill -9 -1234", "kill -TERM -$$", "kill 0", "pgrep x | xargs kill -1", "pgrep x | xargs -r kill -9",
-        "kill $(ps -o ppid= -p 1234)", "kill $(ps -o pid= --ppid $$)", "timeout 10 echo kill -9 -1", "timeout 60 git rm -r --cached ~/.config", "sudo -E npm rm -r ~/.config", "sudo -n echo kill -9 -1", "sudo -E grep -rn kill /etc -1", "rg -t sh -c 'kill -9 -1'", "pkill -f foo", "pkill -P $pid", "pkill -HUP waybar", "pkill -STOP foo", "ps -o ppid= -p $$", "ps --ppid $PPID", "echo $PPID", "readlink /proc/$PPID/exe", "kill '$PPID'", "server & pid=$!; sleep 1; kill $pid", "trap 'kill $pid' EXIT", "systemctl kill -s HUP nginx", "killall foo",
+        "kill $(ps -o ppid= -p 1234)", "kill $(ps -o pid= --ppid $$)", "kill $(ps -eo pid,ppid | awk -v p=$$ '$2==p{print $1}')", "kill $(ps -ef | awk -v ppid=$$ '$3==ppid{print $2}')",
+        "kill $(ps -eo ppid,pid | awk '$1=='$$'{print $2}')", "kill $(ps -o pid=,ppid= --ppid $$ | awk '{print $1}')", "timeout 10 echo kill -9 -1", "timeout 60 git rm -r --cached ~/.config", "sudo -E npm rm -r ~/.config", "sudo -n echo kill -9 -1", "sudo -E grep -rn kill /etc -1", "rg -t sh -c 'kill -9 -1'", "pkill -f foo", "pkill -P $pid", "pkill -HUP waybar", "pkill -STOP foo", "ps -o ppid= -p $$", "ps --ppid $PPID", "echo $PPID", "readlink /proc/$PPID/exe", "kill '$PPID'", "server & pid=$!; sleep 1; kill $pid", "trap 'kill $pid' EXIT", "systemctl kill -s HUP nginx", "killall foo",
         "pkill -u $USER firefox", "pkill -u u -f 'python x.py'", "pkill -9 -u u -x foo", "pkill -0 -u u", "pkill -USR1 waybar", "pkill -SIGUSR1 -u u waybar", "pkill -u u -t pts/3", "pkill -u u -P $pid", "pkill -n -u u", "pkill -nu u", "pkill -g 0 -u u", "pkill -fu u firefox", "pkill -c foo", "killall -qg foo", "pkill -u", "killall -u u firefox", "killall -9 firefox", "killall -o 1h -u u", "echo foo | xargs pkill -u u", "pgrep -u u", "ps -u u", "sudo -u u pkill foo", "pkill foo; sudo -u u ls",
         "loginctl", "loginctl list-sessions", "loginctl show-user u", "loginctl lock-session", "loginctl enable-linger u", "systemctl --user status", "systemctl --user restart exit", "systemctl --user stop foo || exit 1", "systemctl --user daemon-reload; exit", "systemctl status exit", "echo pkill -u u", "grep -rn 'loginctl terminate-user' .", "git commit -m '拦截 systemctl --user exit、pkill -u 😀'", "man loginctl terminate-user",
         // 删除

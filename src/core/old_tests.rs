@@ -62,7 +62,7 @@ fn a_session_with_undo_records_of_an_older_version_is_not_opened() {
                 r.core.prompt(s, "不该发出去😀", &mut r.lp);
                 r.spin(|_, seen| seen.iter().any(|l| l.contains(" end ")));
                 assert!(r.seen.pop().unwrap().contains(UNDONE));
-                assert_eq!(r.core.take_back(s).text, "不该发出去😀");
+                assert_eq!(r.core.take_back(s).flat(), "不该发出去😀");
             }
             assert!(r.core.load_last(&mut r.lp).is_err() || fill > 1);
             r.restart();

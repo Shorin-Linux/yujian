@@ -138,7 +138,7 @@ fn a_picture_becomes_words_for_a_model_that_cannot_see_it() {
     assert_eq!((asked(&a), asked(&b)), (2, 1), "写过的不再问");
     assert!(messages(&a.bodies()[1]).starts_with(front(&body)));
     // 撤掉这一句，把带着图的那一句重做一遍：写成的字照抄，请求一个字节都不差。
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "接着说");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "接着说");
     again(&mut r, s);
     assert_eq!((asked(&a), asked(&b), messages(&a.bodies()[2])), (3, 1, messages(&body)));
     turn(&mut r, s, "接着说");
@@ -171,7 +171,7 @@ fn the_same_picture_is_asked_about_only_once() {
 
     // 三轮都撤掉，再说一遍：图还是那张，字照抄。
     for want in ["同一张，换了名字", "同一张，同一个名字", "两张"] {
-        assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, want);
+        assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), want);
     }
     say(&mut r, s, "撤掉以后再发", &[one]);
     let (last, lines) = (a.bodies().pop().unwrap(), r.log_lines(s));
@@ -335,7 +335,7 @@ fn while_it_looks_the_session_can_be_talked_to_and_stopped() {
     r.core.cancel(s, &mut r.lp);
     r.spin(|core, _| !core.busy(s));
     assert_eq!((r.seen[from..].last().unwrap().as_str(), r.core.sighting(s)), ("0 end Cancelled -", false));
-    assert_eq!(r.core.take_back(s).text, "再说一句，结尾是中文");
+    assert_eq!(r.core.take_back(s).flat(), "再说一句，结尾是中文");
     assert!(!r.lp.armed(K_SIGHT | s.0));
     disk::wait();
     assert_eq!(asked(&b), 1);
@@ -438,8 +438,8 @@ fn a_picture_viewed_again_after_new_words_is_looked_at_again() {
     for w in a.bodies().windows(2) {
         assert!(messages(&w[1]).starts_with(front(&w[0])), "{}\n{}", w[0], w[1]);
     }
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "重开以后");
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "左上角呢");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "重开以后");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "左上角呢");
     turn(&mut r, s, "撤回以后");
     assert_eq!((asked(&a), asked(&b)), (11, 3));
 }
@@ -494,7 +494,7 @@ fn a_picture_whose_words_were_taken_back_is_unseen_again() {
         turn(&mut r, s, "再试一次😀");
         assert_eq!((asked(&b), a.bodies()[0].contains(UNSEEN), a.bodies()[1].contains(UNSEEN)), (2, true, false));
         if back {
-            assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "再试一次😀");
+            assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "再试一次😀");
         }
         let (id, at) = (r.core.id(s).to_owned(), r.dir.join("config.toml"));
         std::fs::write(&at, std::fs::read_to_string(&at).unwrap().replace("vision = \"b/乙\"\n", "")).unwrap();
@@ -561,13 +561,13 @@ fn the_words_go_with_the_message_they_belong_to() {
     r.core.cancel(s, &mut r.lp);
     r.pump(ended);
     // 模型什么都没有做：整句收回来，带着图。
-    let back = r.core.withdraw(s, &mut r.lp).unwrap();
+    let back = r.core.withdraw(s, &mut r.lp).unwrap().one();
     assert_eq!((back.text.as_str(), back.images), ("看看", one.clone()));
     say(&mut r, s, "再来", &[one.clone()]);
     let body = a.bodies().pop().unwrap();
     assert_eq!((asked(&b), body.matches(&tag("图片 1")).count(), body.matches("看看").count()), (1, 1, 0), "{body}");
     turn(&mut r, s, "第二句");
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "第二句");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "第二句");
     again(&mut r, s);
     turn(&mut r, s, "重做以后");
     let body = a.bodies().pop().unwrap();

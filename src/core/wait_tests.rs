@@ -196,8 +196,10 @@ fn a_stopped_session_keeps_the_message_and_says_so() {
     let child = r.awaited(s, "排着的😀");
     assert!(r.core.stop(s, &mut r.lp));
     assert_eq!(r.outcome(child), kept);
-    assert_eq!((r.mail(s).len(), r.inbox(s).len()), (0, 1));
+    disk::wait();
+    assert_eq!((r.mail(s).len(), r.inbox(s).len(), r.inbox(s).last().map(|n| &**n)), (0, 2, Some(door::STOPPED)), "信，和记着它的那个文件");
     r.talk(s, "再说一句");
+    disk::wait();
     assert_eq!((r.mail(s).len(), r.inbox(s).len()), (1, 0));
     // 登记好、排着的时候窗口关了：同一句。
     r.core.prompt(s, "人：要等的", &mut r.lp);

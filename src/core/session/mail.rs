@@ -13,9 +13,9 @@ use super::presets::worn;
 use super::{Core, Note, Session, SessionId, Sink, St, Words, hush, kick, meter, words};
 use crate::base::door::Sent;
 use crate::base::ev::{self, Loop};
-use crate::base::{disk, fmt, fsx, rpc, sys};
+use crate::base::{disk, fmt, rpc, sys};
 use crate::core::acp::Update;
-use crate::core::door::{Door, Letter};
+use crate::core::door::{self, Door, Letter};
 use crate::core::jobs::number;
 use crate::core::log::{self, Log, More};
 use crate::core::{opt, prompt};
@@ -94,11 +94,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.deafen();
         if self.log.len() > 0 && !self.dir.as_os_str().is_empty() {
-            let (path, out) = (self.dir.join("sock"), self.log.out());
-            disk::task(Box::new(#[cold] move || {
-                let _ = fsx::unlink(&path, false);
-                drop(out);
-            }));
+            door::settle(&self.dir, self.log.out(), None);
         }
     }
 }

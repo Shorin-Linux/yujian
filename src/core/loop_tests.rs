@@ -105,12 +105,13 @@ fn a_fixed_loop_runs_at_once_and_then_every_so_often_until_told_to_stop() {
         assert_eq!(r.core.repeat(s, off, &mut r.lp), Err("no loop is running"));
     }
     let n = r.log_lines(s).len();
-    // 模型照日志以为它还在：下一句话后面告诉它一次。
+    // 模型照日志以为它还在：下一句话后面告诉它一次。停下的时候记过一行、当场撤掉了，重开以后才看它。
+    assert_eq!(r.log_lines(s)[n - 1], r#"{"k":"withdraw","skip":[[A,B]]}"#.replace('A', &(n - 2).to_string()).replace('B', &(n - 1).to_string()));
     r.talk(s, "现在呢");
     r.talk(s, "又问");
     let gone = [format!("<scheduled-task id=\"t1\" reason=\"stopped\">\n{STOPPED}\n</scheduled-task>\n"), "t1".into(), "loop".into(), String::new(), "stopped".into()];
     assert_eq!(kinds(&r.log_lines(s)[n..]), ["user", "user", "assistant", "end", "user", "assistant", "end"]);
-    assert_eq!(r.heard(s)[3..], [row("现在呢", "", "", ""), gone, row("又问", "", "", "")]);
+    assert_eq!(r.heard(s)[4..], [row("现在呢", "", "", ""), gone, row("又问", "", "", "")]);
     assert_eq!(r.core.repeat(s, "5m", &mut r.lp), Err("add a prompt after the interval"));
     assert!(!r.core.busy(s) && !r.waits(s));
 }
@@ -232,7 +233,7 @@ fn there_is_only_one_and_the_newest_wins() {
     let n = r.log_lines(s).len();
     r.repeat(s, "off");
     r.idle_for(30);
-    assert_eq!(r.log_lines(s).len(), n);
+    assert_eq!(kinds(&r.log_lines(s)[n..]), ["user", "withdraw"], "只记下停了，没有开回合");
 }
 
 /// 撤掉开它的那一句，循环停下，敲的那一行还给人；撤掉后面的一次，照常。
@@ -310,7 +311,7 @@ fn a_loop_interrupted_before_the_model_did_anything_is_taken_back() {
     cut(&mut r);
     r.left(s, 300);
     let before = r.log_lines(s);
-    assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.text).as_deref(), Some("/loop 5m 别回，结尾是中文"));
+    assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("/loop 5m 别回，结尾是中文"));
     assert_eq!((r.undone(s, &before), r.waits(s)), (0, false));
     r.same_reopened(s);
     r.core.repeat(s, "5m 别回", &mut r.lp).unwrap();
@@ -386,6 +387,124 @@ fn a_loop_does_not_outlive_the_program() {
     assert_eq!([r.undo(s), r.undo(s), r.undo(s)], [Some("现在呢".into()), Some("".into()), Some("/loop 看看".into())]);
 }
 
+/// 人停了以后重开：还是「人停的」，不说成跟着程序没了，也不在界面上提。空闲时停的、正忙时停的、只停循环的都一样；告诉过了就不再说，后来又开的
+/// 一个真的跟着程序没了，照旧说断了。
+#[test]
+fn a_loop_stopped_by_hand_is_still_stopped_after_reopening() {
+    let fake = scheduler();
+    let mut r = rig("l-by-hand", &fake, false);
+    let gone = |id: &str, reason: &str, pace: &str| {
+        let said = if reason == "stopped" { [STOPPED, "\n"].concat() } else { String::new() };
+        [&*format!("<scheduled-task id=\"{id}\" reason=\"{reason}\">\n{said}</scheduled-task>\n"), id, pace, "", reason].map(String::from)
+    };
+    for (busy, once, all) in [(false, false, true), (false, false, false), (true, false, true), (true, false, false), (false, true, true), (false, true, false)] {
+        let what = format!("正忙 {busy}，约的一次 {once}，全部停下 {all}");
+        let s = r.new_session();
+        if once { r.talk(s, "约一次") } else { r.repeat(s, "5m 看看😀") }
+        if busy {
+            let n = fake.bodies().len();
+            r.core.prompt(s, "别回", &mut r.lp);
+            r.pump(|_| fake.bodies().len() > n);
+        }
+        let n = r.log_lines(s).len();
+        if all { assert!(r.core.stop(s, &mut r.lp)) } else { r.core.repeat(s, "off", &mut r.lp).unwrap() }
+        if busy && !all {
+            r.core.cancel(s, &mut r.lp);
+        }
+        r.settle(s);
+        disk::wait();
+        let lines = r.log_lines(s);
+        assert_eq!(kinds(&lines[n..]).join(" "), if busy { "end user withdraw" } else { "user withdraw" }, "{what}");
+        // 停第二次，一个字节都不多写。
+        r.core.stop(s, &mut r.lp);
+        disk::wait();
+        assert_eq!(r.log_lines(s), lines, "{what}");
+        let (sent, turns) = (fake.bodies().len(), r.core.log(s).turns().len());
+        let s = r.reopen(s);
+        r.idle_for(30);
+        assert_eq!((fake.bodies().len(), r.core.log(s).turns().len(), r.core.stopped(s), r.log_lines(s) == lines), (sent, turns, None, true), "{what}");
+        r.talk(s, "短一点");
+        let pace = if once { "" } else { "loop" };
+        assert_eq!(r.heard(s).last().unwrap(), &gone("t1", "stopped", pace), "{what}");
+        r.talk(s, "又问");
+        assert_eq!(r.heard(s).last().unwrap()[0], "又问");
+        // 编号接着往下。再开一次程序，编号又从头来：前面停过的那一行说的不是它。
+        r.repeat(s, "看看");
+        assert_eq!(r.heard(s).last().unwrap()[1], "t2");
+        let s = r.reopen(s);
+        assert_eq!(r.core.stopped(s), Some(true));
+        r.talk(s, "短一点");
+        assert_eq!(r.heard(s).last().unwrap(), &gone("t2", "aborted", "loop"), "{what}");
+        r.repeat(s, "看看");
+        let s = r.reopen(s);
+        r.talk(s, "短一点");
+        assert_eq!(r.heard(s).last().unwrap(), &gone("t1", "aborted", "loop"), "{what}");
+    }
+
+    // 不是人停的（会话要关了、程序要退出了）：不记，重开以后说断了。
+    let s = r.new_session();
+    r.repeat(s, "5m 看看😀");
+    let lines = r.log_lines(s);
+    r.core.wind_down(s, &mut r.lp);
+    disk::wait();
+    assert_eq!(r.log_lines(s), lines);
+    let s = r.reopen(s);
+    assert_eq!(r.core.stopped(s), Some(true));
+
+    // 没有循环、没有定时的，一个字节都不多写。
+    let s = r.new_session();
+    r.talk(s, "你好");
+    let lines = r.log_lines(s);
+    r.core.stop(s, &mut r.lp);
+    disk::wait();
+    assert_eq!(r.log_lines(s), lines);
+}
+
+/// 记下停止的那一行写好了，还没有撤掉就被强行结束的：重开不多出一轮，也不发请求，照旧说是人停的。
+#[test]
+fn cut_off_while_noting_that_a_loop_was_stopped_opens_no_turn() {
+    let fake = scheduler();
+    let mut r = rig("l-cut-note", &fake, false);
+    let s = r.new_session();
+    r.repeat(s, "5m 看看😀");
+    let turns = r.core.log(s).turns().len();
+    assert!(r.core.stop(s, &mut r.lp));
+    disk::wait();
+    let mut lines = r.log_lines(s);
+    assert_eq!(field(&lines.pop().unwrap(), &["k"]), "withdraw");
+    lines.push(String::new());
+    let s = r.open_with(lines.join("\n").as_bytes());
+    r.spin(|core, _| !core.loading(s));
+    let sent = fake.bodies().len();
+    r.idle_for(30);
+    assert_eq!((fake.bodies().len(), r.core.log(s).turns().len(), r.core.stopped(s)), (sent, turns, None));
+    assert_eq!(kinds(&r.log_lines(s)).last().unwrap(), "withdraw", "只补上撤掉的那一行，没有断过的一轮");
+    r.talk(s, "现在呢");
+    assert_eq!(r.heard(s).last().unwrap()[1..], ["t1", "loop", "", "stopped"]);
+    assert_eq!(fake.bodies().last().unwrap().matches("reason=\\\"stopped").count(), 1, "只说一遍");
+}
+
+/// 停了循环，这一轮还没有完就有计划地退出了：重开以后照样接着做那一轮，接着的请求里就告诉模型，只说一遍。
+#[test]
+fn a_turn_to_be_carried_on_is_told_that_its_loop_was_stopped() {
+    let fake = scheduler();
+    let mut r = rig("l-carry", &fake, false);
+    let s = r.new_session();
+    r.repeat(s, "5m 看看😀");
+    let n = fake.bodies().len();
+    r.core.prompt(s, "别回", &mut r.lp);
+    r.pump(|_| fake.bodies().len() > n);
+    r.core.repeat(s, "off", &mut r.lp).unwrap();
+    r.core.halt(s, &mut r.lp);
+    let s = r.reopen(s);
+    assert!(r.core.carry_on(s, &mut r.lp), "{:#?}", r.log_lines(s));
+    r.pump(|_| fake.bodies().len() > n + 1);
+    let said = last_message(fake.bodies().last().unwrap()).1;
+    assert_eq!((said.matches("reason=\"stopped\"").count(), said.matches("别回").count()), (1, 1), "{said}");
+    r.core.cancel(s, &mut r.lp);
+    r.settle(s);
+}
+
 /// 记着人敲的是什么、可是没有 `woke` 的，不是循环（别的命令以后也这样记）：撤回时还的是敲的那一行，重做时原样再说一遍，重开以后没有定时可告诉。
 #[test]
 fn a_line_with_what_was_typed_is_a_loop_only_when_it_also_names_a_wakeup() {
@@ -444,7 +563,7 @@ fn a_preset_without_wakeups_has_no_loops() {
     r.core.repeat(s, "5m 压的时候开的😀", &mut r.lp).unwrap();
     let n = r.heard(s).len();
     r.settle(s);
-    assert_eq!((r.core.take_back(s).text.as_str(), r.waits(s), r.heard(s).len()), ("/loop 5m 压的时候开的😀", false, n));
+    assert_eq!((r.core.take_back(s).flat().as_str(), r.waits(s), r.heard(s).len()), ("/loop 5m 压的时候开的😀", false, n));
 }
 
 /// 后台命令的回报照样排着、照样来，和循环的话互不相干。
@@ -489,7 +608,7 @@ fn taking_back_the_old_line_leaves_the_newer_loop_alone() {
     r.spin(|core, _| !core.busy(s));
     // 乙那一句还排着，轮到它以前撤掉甲。
     assert!(r.core.sessions[0].roused());
-    assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.text).as_deref(), Some("/loop 5m 别回，甲"));
+    assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("/loop 5m 别回，甲"));
     r.settle(s);
     assert_eq!(r.heard(s).last(), Some(&row(&task("t2", "乙😀"), "t2", "fixed", "/loop 10m 乙😀")));
     r.left(s, 600);
@@ -521,7 +640,7 @@ fn a_loop_whose_line_could_not_be_written_never_started() {
     r.core.repeat(s, "5m 看看😀", &mut r.lp).unwrap();
     r.spin(|_, seen| seen.iter().any(|l| l.contains(NO_LOG)));
     r.settle(s);
-    assert_eq!((r.core.take_back(s).text.as_str(), r.waits(s)), ("/loop 5m 看看😀", false));
+    assert_eq!((r.core.take_back(s).flat().as_str(), r.waits(s)), ("/loop 5m 看看😀", false));
     r.core.sessions[0].log.only_read(false);
     r.talk(s, "现在呢");
     assert_eq!(r.heard(s).iter().map(|h| h[0].as_str()).collect::<Vec<_>>(), ["垫一句", "现在呢"]);
@@ -533,7 +652,7 @@ fn a_loop_whose_line_could_not_be_written_never_started() {
     r.spin(|_, seen| seen.iter().any(|l| l.contains(NO_LOG)));
     r.core.sessions[0].log.only_read(false);
     r.settle(s);
-    assert_eq!(r.core.take_back(s).text, "");
+    assert_eq!(r.core.take_back(s).flat(), "");
     r.left(s, 300);
     // 没写成的那一句做着的时候人又开了一个、还排着：停的只是没有开成的。
     let stuck = disk::tests::stall();
@@ -549,7 +668,7 @@ fn a_loop_whose_line_could_not_be_written_never_started() {
     r.core.sessions[0].log.only_read(false);
     r.core.cancel(s, &mut r.lp);
     r.settle(s);
-    assert_eq!(r.core.take_back(s).text, "/loop 5m 别回，丙");
+    assert_eq!(r.core.take_back(s).flat(), "/loop 5m 别回，丙");
     assert_eq!(r.heard(s).last(), Some(&row(&task("t4", "丁😀"), "t4", "fixed", "/loop 10m 丁😀")));
     r.left(s, 600);
     // 「停了」那一句没写进去的，下一次请求再告诉它。
@@ -590,7 +709,7 @@ fn what_a_stopped_or_replaced_loop_had_waiting_is_never_handed_over() {
     r.core.repeat(s, "5m 甲", &mut r.lp).unwrap();
     assert!(r.core.stop(s, &mut r.lp));
     r.settle(s);
-    assert_eq!((r.core.take_back(s).text.as_str(), r.waits(s)), ("/loop 5m 甲", false));
+    assert_eq!((r.core.take_back(s).flat().as_str(), r.waits(s)), ("/loop 5m 甲", false));
     busy(&mut r);
     r.core.repeat(s, "5m 乙", &mut r.lp).unwrap();
     r.core.repeat(s, "5m 丙", &mut r.lp).unwrap();
@@ -670,7 +789,7 @@ fn taking_back_the_opening_line_drops_the_round_already_waiting() {
     r.core.cancel(s, &mut r.lp);
     // 界面在这一轮结束的当场就撤，排着的还没有开出下一轮。
     r.spin(|core, _| matches!(core.sessions[0].st, St::Idle));
-    let said = r.core.withdraw(s, &mut r.lp).unwrap();
+    let said = r.core.withdraw(s, &mut r.lp).unwrap().one();
     assert_eq!((said.text.as_str(), r.waits(s), r.core.sessions[0].notes.len()), ("/loop 5m 别回😀", false, 0));
     r.idle_for(50);
     assert_eq!(fake.bodies().len(), 1);
@@ -679,7 +798,7 @@ fn taking_back_the_opening_line_drops_the_round_already_waiting() {
     let n = fake.bodies().len();
     r.due(s);
     r.spin(|core, _| core.sessions[0].roused());
-    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.text).as_deref(), Some("/loop 5m 看看"));
+    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("/loop 5m 看看"));
     r.idle_for(50);
     assert_eq!((fake.bodies().len(), r.waits(s)), (n, false));
 }

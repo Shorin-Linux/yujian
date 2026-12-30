@@ -251,7 +251,7 @@ struct Session {
     /// 待送：回合进行中又说的话，一句一条。只存在这里；只有 `start_request` 把它们接成一句（[`joined`]）写进日志。
     pending: Vec<Said>,
     /// 回合停下（被打断、出错）时没送出去的待送的话：等头取走，见 [`Core::take_back`]。
-    back: Said,
+    back: Vec<Said>,
     /// 人说的、还不知道写进了文件没有的话，各是日志的第几行（已经知道没写进去的是 `usize::MAX`）：没写成的，回合停下时还给人；
     /// 停下时还在写的，写完了再说（[`Core::landed`]）。空的一句记的是停下时别的还在写的那几行。
     unsaved: Vec<(usize, Said)>,
@@ -295,6 +295,8 @@ struct Session {
     wake: Option<Wake>,
     woken: u32,
     awaits: bool,
+    /// 人停了它，还没有记进日志，见 [`Core::unwake`]。
+    unwoken: bool,
     /// 别处交进来、还没进日志的话。
     notes: Vec<Note>,
     /// 用过的最大的后台命令编号（这一次运行里的）。
@@ -316,6 +318,18 @@ struct Session {
 }
 
 impl Session {
+    /// 只在日志里记一行给模型看的：不带那几样事实，也不开回合。写不成的不管。
+    #[lean]
+    fn jot(&mut self, pen: &mut log::Pen, text: &str, tail: &str) {
+        let _ = self.log.append(pen, &mut meter(), &mut #[cold] |o| log::user_with(o, "", text, None, &[tail]));
+    }
+
+    /// 排着的循环的话都不交了，人开循环的那一句也是。
+    #[lean]
+    fn unloop(&mut self) {
+        self.notes.retain(#[cold] |n| !n.looped() && !n.tail.starts_with(TYPED));
+    }
+
     /// 会话有过动静了：在最近用过的里面排到最前面（见 [`recent`]），交给写盘的线程。子代理的、不留在硬盘上的不记。
     #[inline(never)]
     fn stir(&mut self, top: &Arc<Mutex<recent::Top>>) {
@@ -362,7 +376,7 @@ impl Session {
             hand: None,
             st,
             pending: Vec::new(),
-            back: Said::default(),
+            back: Vec::new(),
             unsaved: Vec::new(),
             cancel: false,
             now: false,
@@ -385,6 +399,7 @@ impl Session {
             wake: None,
             woken: 0,
             awaits: false,
+            unwoken: false,
             notes: Vec::new(),
             jobs: 0,
             single: None,
@@ -458,7 +473,7 @@ impl Session {
     /// 等着的不送了，还给人。
     #[cold]
     fn give_back(&mut self) {
-        self.back.add(joined(core::mem::take(&mut self.pending)));
+        self.back.append(&mut self.pending);
     }
 
     /// 排着的话里有要自己开回合的。
@@ -601,7 +616,7 @@ fn joined(all: Vec<Said>) -> Said {
 }
 
 impl Said {
-    /// 连着说的几句接在一起，中间隔一个空行。
+    /// 连着说的几句接在一起，中间隔一个空行。命令（`bang` 的、开循环的）不能接：接上就成了别的意思。
     #[lean]
     pub fn add(&mut self, more: Said) {
         if self.text.is_empty() {
@@ -609,10 +624,6 @@ impl Said {
         }
         if !more.text.is_empty() {
             self.text.push_str("\n\n");
-        }
-        // 头一句的看 `bang`，后面的命令照人敲的写。
-        if more.bang {
-            self.text.push('!');
         }
         let at = self.text.len();
         self.text.push_str(&more.text);
@@ -966,7 +977,12 @@ fn recall_jobs(s: &mut Session, io: &mut [u8]) {
     if from > 0 {
         s.jobs = s.log.entries()[..from].iter().filter_map(#[cold] |e| e.agent()).fold(s.jobs, u32::max);
     }
-    s.awaits = awaited(&s.log).is_some();
+    let on = awaited(&s.log);
+    s.awaits = on.is_some();
+    // 人停的，算这一次运行里挂过：告诉模型的是停了，不是断了，编号也接着往下。
+    if let Some((id, _)) = on && unwoken(&s.log, id) {
+        s.woken = id as u32;
+    }
     let mut again = 0;
     // 派过子代理的，一个能报好几次：数不出来，都看一遍。
     let sent = s.log.entries()[from..].iter().any(|e| e.agent().is_some());
@@ -1059,6 +1075,10 @@ fn scan(s: &mut Session, c: &Conf, io: &mut [u8], pen: &mut log::Pen) -> std::io
         }
         if untitled(s) {
             s.preview += &meta::heading(&s.log, io);
+        }
+        // 平常的到不了这里：最后一行说的是定时没有了。
+        if s.log.entries().last().is_some_and(|e| e.kind == log::USER && e.flags & (GONE | log::JOB) == GONE) {
+            half_noted(s, pen);
         }
         recall_jobs(s, io);
         mail::recall(s, io);
@@ -1316,6 +1336,37 @@ fn awaited(log: &Log) -> Option<(u16, bool)> {
         }
     }
     on
+}
+
+/// 等着的 `id` 是人停的：约它以后有一行说停了、又撤掉了的，见 [`Core::unwake`]。
+#[lean]
+fn unwoken(log: &Log, id: u16) -> bool {
+    let e = log.entries();
+    let its = wakeup::gone(id as u32, true, false).1;
+    for (i, e) in e.iter().enumerate().rev() {
+        if timed(e) || e.kind == log::USER && e.flags & log::LOOP != 0 {
+            break;
+        }
+        // 撤掉的行在索引里都成了不算数的，那几位别的行也用：看写着什么。这一行很短，都在开头这一截里。
+        if e.kind == log::OTHER && e.flags & GONE == GONE && log.near(i, false).after(&its).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 说定时、循环没有了的那一行有的两位。
+const GONE: u8 = log::WOKE | log::GONE;
+
+/// 记下人停了定时的那一行写了，还没有撤掉，程序就没了（见 [`Core::unwake`]）：撤掉它，不然看着像又开了一轮。交给模型的那一行（[`Core::missed`]）
+/// 总在一轮里，不是它。
+#[lean]
+fn half_noted(s: &mut Session, pen: &mut log::Pen) {
+    let Some((_, e)) = s.log.entries().split_last() else { return };
+    let before = e.iter().rfind(#[cold] |e| !matches!(e.kind, log::OTHER | log::BAD | log::COMPACT));
+    if before.is_some_and(#[cold] |e| e.kind == log::END && e.n != prompt::RESTARTED) {
+        let _ = s.log.withdraw(s.log.len() - 1, pen, &mut meter());
+    }
 }
 
 /// 标题里没有第一句话的那一段。
@@ -2453,7 +2504,7 @@ impl Core {
     fn present(&self, k: usize, m: &mut Meta) {
         let s = &self.sessions[k];
         // 第一句没写成、等着还给人的，标题照那一句：得切得回去才拿得到。
-        m.title = if s.preview.is_empty() { meta::title(&s.back.text) } else { meta::shown(&s.preview).into() };
+        m.title = if s.preview.is_empty() { meta::title(s.back.first().map_or("", #[cold] |b| &b.text)) } else { meta::shown(&s.preview).into() };
         m.live = if self.works(SessionId(k as u32)) { Live::Busy } else { Live::Idle };
         (m.wakes, m.sub, m.updated) = (s.wake.is_some(), false, s.moved);
         m.paid.clone_from(&s.paid);
@@ -2668,8 +2719,9 @@ impl Core {
         self.sessions[s.0 as usize].log.image(row as usize, name)
     }
 
-    /// 回合停下（被打断、出错）时没送出去的话：交回并清掉，由头还给人。会话此时可能又在跑了（到点的话开的回合）。
-    pub fn take_back(&mut self, s: SessionId) -> Said {
+    /// 回合停下（被打断、出错）时没送出去的话：照先后交回并清掉，由头还给人。一条一条的，话和命令（`bang` 的、`/loop` 开头的）不接在一起。会话此时
+    /// 可能又在跑了（到点的话开的回合）。排着的循环另外记着，不知道比别的几条先还是后，在最前面。
+    pub fn take_back(&mut self, s: SessionId) -> Vec<Said> {
         core::mem::take(&mut self.sessions[s.0 as usize].back)
     }
 
@@ -2694,8 +2746,31 @@ impl Core {
     /// 这个会话里的全部停下（`/stop`）：打断正在跑的回合，停掉后台命令，取消挂着的 `schedule_wakeup`、`/loop`；已经排着、还没交给模型的
     /// 也不再叫醒它，跟着下一次请求走（见 [`Core::start_request`]），只有循环的不交了，其中人开它的那一句等头取走（[`Core::take_back`]）。
     /// 交回原来有没有东西可停。
+    ///
+    /// 这是人要停的，重开以后也算数：排着的信留在收件目录里，记下来，重开以后不为它们开回合（见 [`door::settle`]）；循环、定时也记一行
+    /// 是人停的，见 [`Core::unwake`]。
     #[lean]
     pub fn stop(&mut self, s: SessionId, lp: &mut Loop) -> bool {
+        let sess = &mut self.sessions[s.0 as usize];
+        sess.unwoken |= sess.wake.is_some() || sess.notes.iter().any(#[cold] |n| n.waking() && !n.quiet);
+        let any = self.wind_down(s, lp);
+        self.unwake(s.0 as usize, false);
+        let (sess, mut held) = (&self.sessions[s.0 as usize], String::new());
+        for n in &sess.notes {
+            if let Words::Letter(l) = &n.words {
+                held += &l.name;
+                held.push('\n');
+            }
+        }
+        if !held.is_empty() {
+            door::settle(&sess.dir, sess.log.out(), Some(held));
+        }
+        any
+    }
+
+    /// 同 [`Core::stop`]，不是人要停的：会话要关了、程序要退出了，派出它的停了。什么都不记，重开以后照没有停过的办。
+    #[lean]
+    pub fn wind_down(&mut self, s: SessionId, lp: &mut Loop) -> bool {
         let mut any = self.busy(s) || self.standing(s).0 > 0;
         self.cancel(s, lp);
         self.stop_jobs(s, (0, u32::MAX), Some(true), lp);
@@ -2704,13 +2779,12 @@ impl Core {
         let sess = &mut self.sessions[s.0 as usize];
         any |= sess.wake.take().is_some();
         // 开循环的那一句还没有交出去的，和别的没送出去的话一样还给人；到了点的一次写着「定下一次」，停了就不交了。
-        sess.notes.retain(|n| {
-            let said = n.tail.starts_with(TYPED);
-            if said {
-                sess.back.add(Said::of(String::new(), &n.tail));
+        for n in &sess.notes {
+            if n.tail.starts_with(TYPED) {
+                sess.back.push(Said::of(String::new(), &n.tail));
             }
-            !said && !n.looped()
-        });
+        }
+        sess.unloop();
         for n in &mut sess.notes {
             any |= !core::mem::replace(&mut n.quiet, true);
         }
@@ -2749,10 +2823,15 @@ impl Core {
             let n = s.notes.len();
             // 到了点、还没交出去的也不交了。
             s.notes.retain(|n| !n.waking());
-            return if s.wake.take().is_some() || s.notes.len() < n { Ok(()) } else { Err(apart!("cold", "no loop is running")) };
+            if s.wake.take().is_none() && s.notes.len() == n {
+                return Err(apart!("cold", "no loop is running"));
+            }
+            s.unwoken = true;
+            self.unwake(i, false);
+            return Ok(());
         };
         // 换掉的那个循环还排着的话不交了。
-        s.notes.retain(|n| !n.looped());
+        s.unloop();
         s.woken = s.woken.saturating_add(1);
         let mut w = Wake { id: s.woken, given: 1, at: 0, prompt: prompt.into(), pace, why: String::new() };
         let line = tools::join(&["/loop ", said]);
@@ -2827,6 +2906,27 @@ impl Core {
         }
     }
 
+    /// 人停了定时、循环，模型还不知道：在日志里记一行，随即撤掉（同退出时后台命令的回报，见 [`Core::halt_one`]），重开以后才知道是人停的，不是跟着程序
+    /// 没了的。正忙的等这一轮结束了再记；这一轮停在一半、以后接着做的（`round`），记在它里面，不撤，接着做的时候模型就看见了。
+    #[lean]
+    fn unwake(&mut self, i: usize, round: bool) {
+        let s = &mut self.sessions[i];
+        if !s.unwoken || !round && !matches!(s.st, St::Idle) {
+            return;
+        }
+        s.unwoken = false;
+        // 又约了一次的、已经告诉过模型的，没有要记的。
+        if s.wake.is_some() || !s.awaits || refresh(s, &mut self.io).is_err() {
+            return;
+        }
+        let (from, Some((id, looped))) = (s.log.len(), awaited(&s.log)) else { return };
+        let (text, tail) = wakeup::gone(id as u32, true, looped);
+        s.jot(&mut self.pen, &text, &tail);
+        if !round && s.log.len() > from {
+            let _ = s.log.withdraw(from, &mut self.pen, &mut meter());
+        }
+    }
+
     /// 发请求以前：模型以为还有定时、循环在等，其实没有了，告诉它一次。人停的，撤掉了到点的那一句或者改它的那一次，程序重开过（这一次运行里一次都
     /// 没有挂过）。
     #[lean]
@@ -2842,7 +2942,7 @@ impl Core {
 
     /// 撤掉刚被打断的那个回合，交回它的那句话。只在这个回合里模型什么都没做的时候撤：会话空闲，日志的末尾
     /// 就是开回合的那一句和结束的记录。撤掉的两行留在文件里，以后不进请求。
-    pub fn withdraw(&mut self, s: SessionId, lp: &mut Loop) -> Option<Said> {
+    pub fn withdraw(&mut self, s: SessionId, lp: &mut Loop) -> Option<Vec<Said>> {
         let sess = &mut self.sessions[s.0 as usize];
         if !matches!(sess.st, St::Idle) || refresh(sess, &mut self.io).is_err() {
             return None;
@@ -2854,7 +2954,7 @@ impl Core {
 
     /// 见 [`Core::withdraw`]：末尾没有模型的话，细看这一轮是不是真的什么都没做。
     #[lean]
-    fn idle_turn(&mut self, s: SessionId, lp: &mut Loop) -> Option<Said> {
+    fn idle_turn(&mut self, s: SessionId, lp: &mut Loop) -> Option<Vec<Said>> {
         let sess = &mut self.sessions[s.0 as usize];
         // 这一轮里换过模型的，记在结束那一行后面。
         let e = sess.log.entries();
@@ -2874,17 +2974,17 @@ impl Core {
         self.retract(s, Take::Undo, lp)
     }
 
-    /// 撤掉人最近说的一句和它以后的，交回那句话；一起送的几句算一句。最后一轮里没有人说的话的，撤掉整轮，交回空的；
+    /// 撤掉人最近说的一句和它以后的，交回那句话；一起送的几句算一句，一条一条交回（见 [`Core::take_back`]）。最后一轮里没有人说的话的，撤掉整轮，交回空的；
     /// 最后做的是压缩的只撤压缩，也交回空的；在一轮中间自动压的不单独撤，跟着它前面的话走。
     /// 有话在等命令结束的，先交回最后说的那一句，日志不动。没有可撤的、正忙着的是 `None`。
     #[lean]
-    pub fn undo(&mut self, s: SessionId, lp: &mut Loop) -> Option<Said> {
+    pub fn undo(&mut self, s: SessionId, lp: &mut Loop) -> Option<Vec<Said>> {
         let sess = &mut self.sessions[s.0 as usize];
         // 刚说的一条命令也在那里，还没有开始：同刚说的话，正忙着。
         if matches!(sess.st, St::Start | St::Read(_)) && sess.hand.is_none() {
             return None;
         }
-        sess.pending.pop().or_else(|| self.retract(s, Take::Undo, lp))
+        sess.pending.pop().map(#[cold] |p| vec![p]).or_else(|| self.retract(s, Take::Undo, lp))
     }
 
     /// 撤掉同样的几行，把开头的几句照原样再发一遍。没有可重做的、正忙着的交回 false。
@@ -2894,20 +2994,20 @@ impl Core {
 
     /// `/edit`：人最近说的一句，日志不动；前一个是它在哪，改好了交给 [`Core::edit`]。最后一轮不是人开的、最后做的是清空的、正忙着的是 `None`。
     #[lean]
-    pub fn latest(&mut self, s: SessionId) -> Option<((u32, u32), Said)> {
+    pub fn latest(&mut self, s: SessionId) -> Option<((u32, u32), Vec<Said>)> {
         let i = s.0 as usize;
         let (from, notes) = self.turn(i, Take::Look)?;
-        let mut said = Said::default();
+        let mut said = Vec::new();
         // 后来到的回报、别的会话来的不是人说的。
         for n in notes {
             let (typed, own) = (typed(&n.tail), !n.waking() && n.job().is_none() && !n.peer());
             if let Words::Here(text) = n.words
                 && (typed.is_some() || own)
             {
-                said.add(Said::of(typed.unwrap_or(text), &n.tail));
+                said.push(Said::of(typed.unwrap_or(text), &n.tail));
             }
         }
-        (!said.text.is_empty()).then(|| ((self.sessions[i].log.rev(), from as u32), said))
+        (!said.is_empty()).then(|| ((self.sessions[i].log.rev(), from as u32), said))
     }
 
     /// 改好了：撤掉 `at`（见 [`Core::latest`]）那一句和它以后的，同 [`Core::undo`]；接着由头把改过的发出去。它已经不在了的、正忙着的交回 false。
@@ -2967,7 +3067,7 @@ impl Core {
     /// 撤掉的几行里启动的后台命令停下、不再回报，约下的、改过的 `schedule_wakeup` 取消。更早启动的命令的回报落在这几行里的，跟着下一次请求
     /// 再给一遍：命令已经结束了，模型得知道；别的会话发来的也是。
     #[lean]
-    fn retract(&mut self, sid: SessionId, how: Take, lp: &mut Loop) -> Option<Said> {
+    fn retract(&mut self, sid: SessionId, how: Take, lp: &mut Loop) -> Option<Vec<Said>> {
         let i = sid.0 as usize;
         let (from, notes) = self.turn(i, how)?;
         let s = &mut self.sessions[i];
@@ -3019,7 +3119,7 @@ impl Core {
         // 早结束的排在前面。
         let mut rest = core::mem::take(&mut s.notes);
         rest.retain(|n| !(woke && n.waking()) && !n.job().is_some_and(&gone));
-        let (mut back, other) = (Said::default(), s.wake.is_some());
+        let (mut back, other) = (Vec::new(), s.wake.is_some());
         for n in notes {
             let (again, typed) = (matches!(how, Take::Redo) && !n.quiet, typed(&n.tail));
             // 重做开循环的那一句，就是照它再开一个；后来又开了别的，只把它再说一遍。
@@ -3035,7 +3135,7 @@ impl Core {
                 }
                 words if keep => self.sessions[i].notes.push(Note { words, quiet: true, ..n }),
                 // `typed` 排在第几格都认：旧版写的不在最前面（`shell` 在最前面）。
-                Words::Here(text) if typed.is_some() || !n.waking() && n.job().is_none() => back.add(Said::of(typed.unwrap_or(text), &n.tail)),
+                Words::Here(text) if typed.is_some() || !n.waking() && n.job().is_none() => back.push(Said::of(typed.unwrap_or(text), &n.tail)),
                 _ => {}
             }
         }
@@ -4389,7 +4489,10 @@ impl Core {
                 s.wake = None;
                 lp.timer_del(K_WAKE | i as u32);
             }
-            s.back.add(u.1)
+            // 空的是记着回答、命令的结果的那一条，没有话要还。
+            if !u.1.text.is_empty() {
+                s.back.push(u.1);
+            }
         });
         // 有没写成的，不管回合是怎么停下的都说出来。
         error = error.or((core::mem::take(&mut s.fault) || bad).then_some(NO_LOG));
@@ -4412,6 +4515,9 @@ impl Core {
         // 赶在下面几样前面：换预设会在 `end` 后面再记几行，先压缩的又忙起来了；下一回合要到 [`Core::end_turn`] 里才开。
         if !self.callers.is_empty() {
             self.answered(i, lp);
+        }
+        if self.sessions[i].unwoken {
+            self.unwake(i, false);
         }
         let s = &self.sessions[i];
         if s.due != 0 || s.shelf[0].len() + s.shelf[1].len() > 0 {

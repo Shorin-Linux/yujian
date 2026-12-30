@@ -316,7 +316,7 @@ fn what_is_said_while_counting_waits_for_it() {
         assert_eq!(field(&lines[25], &["text"]), "数的时候说的😀\n\n又一句");
         if esc {
             assert_eq!((tail, fake.bodies().len()), (vec!["compact".into(), "user".into(), "end".into()], 0));
-            assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().text, "数的时候说的😀\n\n又一句");
+            assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().flat(), "数的时候说的😀\n\n又一句");
             assert_eq!(r.undo(s).as_deref(), Some(""), "压缩还在");
         } else {
             assert_eq!(tail, ["compact", "user", "assistant", "end"]);
@@ -340,7 +340,7 @@ fn a_request_waits_for_the_count_and_can_be_stopped_meanwhile() {
     r.core.cancel(s, &mut r.lp);
     r.round();
     assert!(!r.core.busy(s) && r.seen.last().unwrap() == "0 end Cancelled -", "{:?}", r.seen);
-    assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().text, "接着说，结尾是中文");
+    assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().flat(), "接着说，结尾是中文");
     assert_eq!(fake.bodies().len(), 0);
     // 数的时候又说的，和前一句一起发（前一句已经在日志里了，各是一行）。
     r.core.prompt(s, "接着说", &mut r.lp);
@@ -652,8 +652,8 @@ fn clearing_in_any_order_leaves_what_was_said_since() {
                 }
             }
             7 => {
-                let got = r.core.latest(s);
-                assert_eq!(got.as_ref().map(|g| g.1.text.as_str()), last.map(|k| kept[k].as_str()));
+                let got = r.core.latest(s).map(|g| (g.0, g.1.flat()));
+                assert_eq!(got.as_ref().map(|g| g.1.as_str()), last.map(|k| kept[k].as_str()));
                 if let (Some(k), Some((at, _))) = (last, got) {
                     let before = r.log_lines(s);
                     assert!(r.core.edit(s, at, &mut r.lp));

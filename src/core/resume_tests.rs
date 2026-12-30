@@ -77,7 +77,7 @@ fn a_turn_stopped_by_quitting_goes_on_when_the_session_is_opened_again() {
     assert!(got[2].1.ends_with(&format!("再补一句😀\n{STOPPED}")), "{got:?}");
     assert!(!r.dir.join("work/ran").exists());
     // 撤回的是最后一句和它以后的，接着做的那一截跟着它。
-    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.text).as_deref(), Some("再补一句😀"));
+    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("再补一句😀"));
     assert_eq!(kinds(&r.log_lines(s)).join(" "), "user assistant tool tool user end resume assistant end withdraw");
 
     // 刚说完就退：请求还没有发。
@@ -89,7 +89,7 @@ fn a_turn_stopped_by_quitting_goes_on_when_the_session_is_opened_again() {
     assert!(r.core.carry_on(s, &mut r.lp));
     r.pump(ended);
     assert_eq!(fake.bodies().len(), n + 1);
-    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.text).as_deref(), Some("说完就退"), "撤回的是一整轮");
+    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("说完就退"), "撤回的是一整轮");
     assert_eq!(kinds(&r.log_lines(s)).join(" "), "user end resume assistant end withdraw");
 }
 
@@ -404,12 +404,12 @@ fn reports_the_old_version_wrote_after_the_last_turn_are_not_a_turn() {
         r.core.prompt(s, "说错了", &mut r.lp);
         r.core.cancel(s, &mut r.lp);
         r.settle(s);
-        assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.text).as_deref(), Some("说错了"));
+        assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("说错了"));
         let n = fake.bodies().len();
         r.talk(s, "怎么样了");
         let body = fake.bodies().split_off(n).concat();
         assert_eq!(["<command-ended", "aborted"].map(|w| body.matches(w).count()), [log.matches("quiet").count(), 0], "{log}{body}");
-        assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.text).as_deref(), Some("怎么样了"));
+        assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("怎么样了"));
     }
 }
 
@@ -484,7 +484,7 @@ fn background_commands_stopped_by_quitting_say_so() {
     let (_, id, ..) = begin(&mut r, "最后说的😀");
     r.core.halt(SessionId(0), &mut r.lp);
     let s = r.again(&id);
-    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.text).as_deref(), Some("最后说的😀"));
+    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("最后说的😀"));
     r.talk(s, "换一句");
     assert!(heard(&fake).ends_with(&format!("换一句\n{both}")), "{}", heard(&fake));
 
@@ -595,5 +595,5 @@ fn leaving_again_before_the_first_word_goes_on_the_next_time_too() {
     }
     let s = r.again(&id);
     assert_eq!(kinds(&r.log_lines(s)).join(" "), "user end resume end resume end");
-    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.text).as_deref(), Some("做一件事😀"));
+    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("做一件事😀"));
 }

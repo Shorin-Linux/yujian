@@ -102,7 +102,7 @@ fn a_session_goes_on_with_the_chosen_model_and_reopens_with_it() {
 
     // 撤回不撤换过的。强度回到默认的，那一格不写。
     r.core.set_effort(s, "");
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "第二句");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "第二句");
     disk::wait();
     let id = r.core.id(s).to_owned();
     assert_eq!(field(&std::fs::read_to_string(r.core.session_dir(&id).join("meta.json")).unwrap(), &["model"]), "b/乙.2:x");
@@ -176,7 +176,7 @@ fn a_change_during_a_turn_waits_for_the_next_request() {
     let lines = r.log_lines(s);
     assert_eq!(kinds(&lines), ["user", "end", "model", "effort"]);
     assert_eq!([field(&lines[2], &["model"]), field(&lines[3], &["effort"])], ["b/plain", "high"]);
-    assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().text, "头一句😀");
+    assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().flat(), "头一句😀");
     turn(&mut r, s, "再来");
     assert_eq!((a.bodies().len(), field(&b.bodies()[0], &["model"])), (1, "plain".into()));
     assert_eq!(field(&b.bodies()[0], &["reasoning_effort"]), "<none>", "这个模型没有这一档，不发");

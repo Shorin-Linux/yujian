@@ -118,7 +118,7 @@ impl Core {
         on
     }
 
-    /// 会话 `id` 派的、派的再派的，还开着的里面有没有在做的。`lp` 是要停下它们：人直接说的那几轮不欠报告，[`Core::stop`] 停 `id` 时不管。
+    /// 会话 `id` 派的、派的再派的，还开着的里面有没有在做的。`lp` 是要停下它们：人直接说的那几轮不欠报告，[`Core::wind_down`] 停 `id` 时不管。
     #[lean]
     pub fn below(&mut self, id: &str, mut lp: Option<&mut Loop>) -> bool {
         let mut any = false;
@@ -127,7 +127,7 @@ impl Core {
             if s.id != id && self.running(&s.id) && self.under(&s.id, id) {
                 any = true;
                 if let Some(lp) = &mut lp {
-                    self.stop(SessionId(i as u32), lp);
+                    self.wind_down(SessionId(i as u32), lp);
                 }
             }
         }

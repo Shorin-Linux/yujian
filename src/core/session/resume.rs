@@ -120,13 +120,13 @@ impl Core {
             if let Words::Here(text) = &n.words
                 && (round || !n.kept && n.job().is_some())
             {
-                // 不经过 [`Core::push_user`]：不带那几样事实，也不开回合。
-                let _ = s.log.append(&mut self.pen, &mut meter(), &mut #[cold] |o| log::user_with(o, "", text, None, &[&n.tail]));
+                s.jot(&mut self.pen, text, &n.tail);
             }
         }
         if !round && s.log.len() > from {
             let _ = s.log.withdraw(from, &mut self.pen, &mut meter());
         }
+        self.unwake(i, round);
         self.sign_due(i);
         let s = &mut self.sessions[i];
         if round {

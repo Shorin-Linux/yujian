@@ -228,7 +228,7 @@ impl Core {
                     if s.notes[k].waking() {
                         let n = s.notes.remove(k);
                         if n.opens() {
-                            s.back.add(Said::of(String::new(), &n.tail));
+                            s.back.push(Said::of(String::new(), &n.tail));
                         }
                     }
                 }

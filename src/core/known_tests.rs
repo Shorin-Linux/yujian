@@ -130,7 +130,7 @@ fn it_shares_one_trip_with_memory_and_stops_the_same() {
     let hold = HOLD.lock().unwrap();
     r.core.prompt(s, "先说的，结尾是中文", &mut r.lp);
     r.stops_at_once(s);
-    assert_eq!((r.core.take_back(s).text.as_str(), r.core.log(s).len()), ("先说的，结尾是中文", 0));
+    assert_eq!((r.core.take_back(s).flat().as_str(), r.core.log(s).len()), ("先说的，结尾是中文", 0));
     drop(hold);
     r.talk(s, "再说😀");
     let said = last(&fake);

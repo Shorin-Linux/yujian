@@ -438,10 +438,24 @@ fn judge(mut words: &[&[u8]], at: &mut At) -> Found {
     Ok(())
 }
 
-/// `$PPID`，前面可以有 `-`、`-P`、`--parent=`；`$(ps -o ppid= -p $$)` 也是，`ps --ppid $$` 是它自己起的那些，不是。
+/// `$PPID`，前面可以有 `-`、`-P`、`--parent=`；`$(ps -o ppid= -p $$)` 也是。`ps --ppid $$` 是它自己起的那些，不是。
 #[lean]
 fn parent(x: &[u8]) -> bool {
-    listed(b"$PPID -$PPID -P$PPID --parent=$PPID ${PPID} -${PPID} -P${PPID} --parent=${PPID}", x) || x.starts_with(b"$(ps ") && fmt::find(x, b"ppid").is_some_and(|n| x[n - 1] != b'-') && fmt::find(x, b"$$").is_some()
+    let (ps, rest) = x.split_at(fmt::find(x, b"|").unwrap_or(x.len()));
+    let has = |x: &[u8], w| fmt::find(x, w).is_some();
+    listed(b"$PPID -$PPID -P$PPID --parent=$PPID ${PPID} -${PPID} -P${PPID} --parent=${PPID}", x)
+        || x.starts_with(b"$(ps ") && has(ps, b"ppid") && (has(ps, b"$$") && !has(ps, b"--ppid") || has(rest, b"$$") && !others(ps, rest))
+}
+
+/// 从 `ps` 列的单子里照 `$$` 挑的（`rest` 是管道后面的），印的都是 `pid` 那一栏：挑的是自己起的那些。看不清印了哪一栏的都不算
+/// （没有 `print`，`$0`、`$NF`，第 10 栏以后，`pid` 和 `ppid` 没有写在同一串里的）。
+#[lean]
+fn others(ps: &[u8], rest: &[u8]) -> bool {
+    let Some(at) = fmt::find(rest, b"print") else { return false };
+    let list = ps.split(|&c| c == b' ').find(|w| fmt::find(w, b"ppid").is_some()).unwrap_or(b"");
+    let Some(col) = list.split(|&c| c == b',').take(9).position(|c| c.starts_with(b"pid") || c.ends_with(b"opid")) else { return false };
+    let mut cols = rest[at..].split(|&c| matches!(c, 1 | b'$')).skip(1).peekable();
+    cols.peek().is_some() && cols.all(|c| c.first() == Some(&(b'1' + col as u8)) && !c.get(1).is_some_and(u8::is_ascii_digit))
 }
 
 #[lean]

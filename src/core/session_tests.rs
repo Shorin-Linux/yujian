@@ -69,6 +69,22 @@ mod spill;
 #[path = "undo_tests.rs"]
 mod undo;
 
+/// 交回来的几条接成一句再比：测试里多半只有一条，或者都是话。
+trait Flat {
+    fn one(self) -> Said;
+    fn flat(self) -> String;
+}
+
+impl Flat for Vec<Said> {
+    fn one(self) -> Said {
+        joined(self)
+    }
+
+    fn flat(self) -> String {
+        self.one().text
+    }
+}
+
 const WATCHDOG: u32 = 0x7F00_0001;
 
 struct Rig {
@@ -422,7 +438,7 @@ fn cancel_while_the_reply_is_streaming() {
     r.pump(|seen| seen.iter().any(|l| l.contains(" end ")));
     assert_eq!(r.seen, ["0 text \"说到一半😀\"", "0 end Cancelled -"]);
     assert!(!r.core.busy(s));
-    assert_eq!(r.core.take_back(s).text, "这句没送出去，结尾是中文");
+    assert_eq!(r.core.take_back(s).flat(), "这句没送出去，结尾是中文");
     let lines = r.log_lines(s);
     assert_eq!(kinds(&lines), ["user", "assistant", "end"]);
     assert_eq!(field(&lines[1], &["text"]), "说到一半😀");
@@ -462,7 +478,7 @@ fn a_turn_cancelled_before_the_model_did_anything_can_be_withdrawn() {
     r.core.cancel(s, &mut r.lp);
     r.pump(|seen| seen.iter().any(|l| l.contains(" end ")));
     assert_eq!(r.seen, ["0 end Cancelled -"]);
-    assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.text).as_deref(), Some("说错了的一句\n第二行，结尾是中文"));
+    assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("说错了的一句\n第二行，结尾是中文"));
     assert!(r.core.withdraw(s, &mut r.lp).is_none(), "撤过了");
     disk::wait();
     let lines = r.log_lines(s);
@@ -783,7 +799,7 @@ fn the_waiting_message_is_kept_in_the_session_until_it_is_logged() {
     r.core.prompt(s, said, &mut r.lp);
     // 命令跑着：话只在会话里，谁要看就来读；日志里没有它，也取不走。
     assert_eq!(r.waiting(s), said);
-    assert_eq!(r.core.take_back(s).text, "");
+    assert_eq!(r.core.take_back(s).flat(), "");
     assert_eq!(r.waiting(s), said);
     assert_eq!(kinds(&r.log_lines(s)), ["user", "assistant"]);
     std::fs::write(r.dir.join("work/go"), "").unwrap();
@@ -793,7 +809,7 @@ fn the_waiting_message_is_kept_in_the_session_until_it_is_logged() {
     assert!(at("0 user \"顺便看看时间，结尾是中文\"") < at("text \"都知道了\""));
     assert_eq!(r.seen.iter().filter(|l| l.starts_with("0 user ")).count(), 1);
     assert_eq!(r.waiting(s), "");
-    assert_eq!(r.core.take_back(s).text, "");
+    assert_eq!(r.core.take_back(s).flat(), "");
     // 命令没有被打扰：它跑完了，结果是好的。
     assert_eq!(std::fs::read_to_string(r.dir.join("work/done.txt")).unwrap(), "跑完了\n");
     let lines = r.log_lines(s);
@@ -899,7 +915,7 @@ fn what_was_pasted_is_marked_in_the_log_and_comes_back_marked() {
     r.core.say(s, pasted("前面乙段，结尾是中文", &["乙段，结尾是中文"]), &mut r.lp);
     r.core.cancel(s, &mut r.lp);
     r.pump(ended);
-    let back = r.core.take_back(s);
+    let back = r.core.take_back(s).one();
     assert_eq!((back.text.as_str(), parts(&back)), ("甲段😀后面\n\n没有贴的\n\n前面乙段，结尾是中文", vec!["甲段😀".into(), "乙段，结尾是中文".to_owned()]));
     // 头一句就是贴的：会话照样有标题；刚发出就打断，撤回来的还是那几段。
     let s = r.new_session();
@@ -908,7 +924,7 @@ fn what_was_pasted_is_marked_in_the_log_and_comes_back_marked() {
     r.pump(|seen| seen.iter().any(|l| l.starts_with("1 end")));
     let meta = std::fs::read_to_string(r.dir.join("data/sessions").join(r.core.id(s)).join("meta.json")).unwrap();
     assert_eq!(field(&meta, &["preview"]), "整段都是贴的😀");
-    let back = r.core.withdraw(s, &mut r.lp).unwrap();
+    let back = r.core.withdraw(s, &mut r.lp).unwrap().one();
     assert_eq!(parts(&back), [back.text.as_str()]);
     assert_eq!(back.text, "整段都是贴的😀\n第二行，结尾是中文");
 }
@@ -957,11 +973,11 @@ fn pasted_images_are_kept_with_the_words_they_came_with() {
     assert_eq!(last(&r), 5);
     r.core.cancel(s, &mut r.lp);
     r.pump(ended);
-    let back = r.core.take_back(s);
+    let back = r.core.take_back(s).one();
     assert_eq!((back.text.as_str(), back.images), ("甲\n\n没有图的\n\n乙😀", [image("图片 3"), image("图片 4"), image("图片 5")].join(",")));
     assert_eq!(last(&r), 2);
     // 撤掉的不再数。
-    let back = r.core.undo(s, &mut r.lp).unwrap();
+    let back = r.core.undo(s, &mut r.lp).unwrap().one();
     assert_eq!((back.images, last(&r)), ([image("图片 1"), image("图片 2")].join(","), 0));
 }
 
@@ -1031,8 +1047,8 @@ fn interrupting_keeps_the_waiting_message_for_the_head_to_take_back() {
     assert_eq!(fake.bodies().len(), 1);
     // 不丢：头取得走，取一次就没了。不自动发：下一句话的请求里没有它。
     assert_eq!(r.waiting(s), "");
-    assert_eq!(r.core.take_back(s).text, "等它跑完再说这句，结尾是中文");
-    assert_eq!(r.core.take_back(s).text, "");
+    assert_eq!(r.core.take_back(s).flat(), "等它跑完再说这句，结尾是中文");
+    assert_eq!(r.core.take_back(s).flat(), "");
     r.core.prompt(s, "继续", &mut r.lp);
     r.pump(|seen| seen.iter().filter(|l| l.contains(" end ")).count() == 2);
     assert_eq!(fake.bodies().len(), 2);
@@ -1054,13 +1070,13 @@ fn what_is_waiting_is_taken_back_one_at_a_time() {
         r.core.prompt(s, said, &mut r.lp);
     }
     assert!(r.core.unsay(s, 4).is_none());
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "丁😀");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "丁😀");
     let back = r.core.unsay(s, 0).unwrap();
     assert_eq!((&*back.text, &*back.images, &*back.pasted), ("甲😀", r#"{"name":"图片 1"}"#, &[(0, 3, 0)][..]));
     assert_eq!(r.waiting(s), "乙\n\n丙\n两行");
     std::fs::write(r.dir.join("work/go"), "").unwrap();
     r.pump(ended);
-    assert!(r.core.unsay(s, 0).is_none() && r.core.take_back(s).text.is_empty());
+    assert!(r.core.unsay(s, 0).is_none() && r.core.take_back(s).flat().is_empty());
     let lines = r.log_lines(s);
     assert_eq!(kinds(&lines), ["user", "assistant", "tool", "user", "assistant", "end"]);
     assert_eq!(field(&lines[3], &["text"]), "乙\n\n丙\n两行");
@@ -1092,7 +1108,7 @@ fn what_is_waiting_goes_out_at_once_when_asked() {
     let lines = r.log_lines(s);
     assert_eq!(kinds(&lines), ["user", "assistant", "tool", "tool", "end", "user", "assistant", "end"]);
     assert_eq!((field(&lines[4], &["reason"]), field(&lines[7], &["reason"])), ("interrupted".into(), "completed".into()));
-    assert!(!r.dir.join("work/ran.txt").exists() && r.core.take_back(s).text.is_empty());
+    assert!(!r.dir.join("work/ran.txt").exists() && r.core.take_back(s).flat().is_empty());
     assert!(fake.bodies()[1].contains("第二句😀"));
 
     r.seen.clear();
@@ -1102,7 +1118,7 @@ fn what_is_waiting_goes_out_at_once_when_asked() {
     r.core.send_now(s, &mut r.lp);
     r.core.cancel(s, &mut r.lp);
     r.pump(|seen| ends(seen) == 1);
-    assert!(!r.core.busy(s) && r.core.take_back(s).text == "不发的，结尾是中文" && fake.bodies().len() == 3);
+    assert!(!r.core.busy(s) && r.core.take_back(s).flat() == "不发的，结尾是中文" && fake.bodies().len() == 3);
 }
 
 /// 还没有轮到打断，那一轮自己先做完了：由等着的几句开的下一轮不打断。
@@ -1189,8 +1205,8 @@ fn a_turn_ending_on_an_error_keeps_the_waiting_message() {
     assert!(!r.core.busy(s) && r.seen.len() == n);
     assert_eq!(fake.bodies().len(), 1);
     assert_eq!(kinds(&r.log_lines(s)), ["user", "assistant", "end"]);
-    assert_eq!(r.core.take_back(s).text, "这句赶上了出错，结尾是中文");
-    assert_eq!(r.core.take_back(s).text, "");
+    assert_eq!(r.core.take_back(s).flat(), "这句赶上了出错，结尾是中文");
+    assert_eq!(r.core.take_back(s).flat(), "");
     drop(r);
 
     // 同样的先后，但回答是正常收完的：不退回，接着开下一回合把它送出去。
@@ -1207,7 +1223,7 @@ fn a_turn_ending_on_an_error_keeps_the_waiting_message() {
     r.core.prompt(s, "这句赶上了收尾，结尾是中文", &mut r.lp);
     drop(go);
     drive_net(&mut r, s);
-    assert_eq!(r.core.take_back(s).text, "", "回合接着跑，没有可退的");
+    assert_eq!(r.core.take_back(s).flat(), "", "回合接着跑，没有可退的");
     r.pump(|seen| seen.iter().filter(|l| l.contains(" end ")).count() == 2);
     assert_eq!(labels(&r.seen), ["0 text \"讲完了\"", "0 end EndTurn -", "0 user \"这句赶上了收尾，结尾是中文\"", "0 text \"收到\"", "0 end EndTurn -"]);
     assert_eq!(kinds(&r.log_lines(s)), ["user", "assistant", "end", "user", "assistant", "end"]);
@@ -1259,7 +1275,7 @@ fn a_command_ending_and_a_message_arriving_in_the_same_round_make_one_request() 
         assert_eq!(kinds(&lines), ["user", "assistant", "tool", "user", "assistant", "end"]);
         assert_eq!(lines.iter().filter(|l| l.contains(said)).count(), 1);
         assert_eq!(std::fs::read_to_string(r.dir.join("work/done.txt")).unwrap(), "跑完了\n");
-        assert_eq!(r.core.take_back(s).text, "");
+        assert_eq!(r.core.take_back(s).flat(), "");
     }
 }
 
@@ -1723,7 +1739,7 @@ fn a_log_changed_from_outside_is_rescanned_before_each_request() {
     let body = fake.bodies().last().unwrap().clone();
     assert!(field(&body, &["messages", "0", "content"]).ends_with(" --help`.\n文件没了"));
     assert!(json::get(&body, &["messages", "1"]).is_none());
-    assert_eq!(r.core.take_back(s).text, "", "以前的回合里说的早就写成了，不还");
+    assert_eq!(r.core.take_back(s).flat(), "", "以前的回合里说的早就写成了，不还");
 
     // 整个会话目录被删：这一回合以出错结束，不崩。
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -2339,7 +2355,7 @@ fn interrupting_keeps_the_wakeup_and_a_due_one_opens_the_next_turn() {
     r.pump(ended);
     assert_eq!(r.seen.last().unwrap(), "0 end Cancelled -");
     r.pump(|seen| seen.iter().filter(|l| l.contains(" end ")).count() == 2);
-    assert_eq!((r.core.take_back(s).text, r.core.take_back(s).text), ("人说的，要退回来".into(), String::new()));
+    assert_eq!((r.core.take_back(s).flat(), r.core.take_back(s).flat()), ("人说的，要退回来".into(), String::new()));
     let lines = r.log_lines(s);
     assert_eq!(kinds(&lines), ["user", "assistant", "tool", "tool", "end", "user", "assistant", "end"]);
     assert!(!lines.iter().any(|l| l.contains("人说的，要退回来")));
@@ -2585,7 +2601,7 @@ fn play(state: &'static str, ops: &str, end: &'static str) -> String {
     assert_eq!(told, logged, "{state} {ops} {end}");
     // 刚开就被打断的那一次还没发出去，不算。
     let sent = fake.requests.lock().unwrap().iter().filter(|q| !q.is_empty()).count();
-    format!("{} / 取回「{}」/ {sent}", row.join(" "), r.core.take_back(s).text.replace(SAID, "H"))
+    format!("{} / 取回「{}」/ {sent}", row.join(" "), r.core.take_back(s).flat().replace(SAID, "H"))
 }
 
 #[test]
@@ -2734,7 +2750,7 @@ fn words_of_a_turn_that_stopped_before_the_write_failed_come_back() {
             r.core.cancel(s, &mut r.lp);
         }
         r.spin(|_, seen| ended(seen));
-        assert_eq!(r.core.take_back(s).text, "", "还不知道写成了没有");
+        assert_eq!(r.core.take_back(s).flat(), "", "还不知道写成了没有");
         r.seen.clear();
     };
     let failed = |r: &mut Rig, s: SessionId| {
@@ -2743,7 +2759,7 @@ fn words_of_a_turn_that_stopped_before_the_write_failed_come_back() {
         disk::wait();
         assert_eq!(r.seen, [format!("{} end EndTurn \"cannot write the session log; check disk space and directory permissions\"", s.0)]);
         r.seen.clear();
-        r.core.take_back(s).text
+        r.core.take_back(s).flat()
     };
     for bad in [true, false] {
         for said in ["答到一半打断😀停住", "当场被拒"] {
@@ -2763,7 +2779,7 @@ fn words_of_a_turn_that_stopped_before_the_write_failed_come_back() {
             // 说完了：不再报，也不再还；没写成的那一句不在日志里。
             r.core.prompt(s, "接着说", &mut r.lp);
             r.pump(ended);
-            assert_eq!((r.core.take_back(s).text.as_str(), r.turns_ended()), ("", 1), "{said}");
+            assert_eq!((r.core.take_back(s).flat().as_str(), r.turns_ended()), ("", 1), "{said}");
             assert_eq!(std::fs::read_to_string(r.log_path(s)).unwrap().matches(said).count(), !bad as usize, "{said}");
         }
     }
@@ -2815,11 +2831,11 @@ fn words_of_a_turn_that_stopped_before_the_write_failed_come_back() {
     let stuck = disk::tests::stall();
     r.core.sessions[s.0 as usize].log.only_read(true);
     stop(&mut r, s, "撤回来的😀停住");
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "撤回来的😀停住");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "撤回来的😀停住");
     drop(stuck);
     disk::wait();
     r.idle_for(30);
-    assert_eq!((r.core.take_back(s).text.as_str(), r.turns_ended()), ("", 0));
+    assert_eq!((r.core.take_back(s).flat().as_str(), r.turns_ended()), ("", 0));
     r.core.sessions[s.0 as usize].log.only_read(false);
 
     // 说的话写进去了，从说到一半的回答起一直写不进去：只报一次，没有话要还。
@@ -2833,7 +2849,7 @@ fn words_of_a_turn_that_stopped_before_the_write_failed_come_back() {
     r.idle_for(100);
     disk::wait();
     let ends: Vec<_> = r.seen.drain(..).filter(|l| l.contains(" end ")).collect();
-    assert_eq!((ends, r.core.take_back(s).text.as_str()), (vec!["4 end Cancelled -".into(), "4 end EndTurn \"cannot write the session log; check disk space and directory permissions\"".into()], ""));
+    assert_eq!((ends, r.core.take_back(s).flat().as_str()), (vec!["4 end Cancelled -".into(), "4 end EndTurn \"cannot write the session log; check disk space and directory permissions\"".into()], ""));
     r.core.sessions[s.0 as usize].log.only_read(false);
 
     // 回答的时候日志没了，也打不开新的：说过的这一句同样还给人。
@@ -2843,7 +2859,7 @@ fn words_of_a_turn_that_stopped_before_the_write_failed_come_back() {
     std::fs::create_dir(r.log_path(s)).unwrap();
     r.core.cancel(s, &mut r.lp);
     r.pump(ended);
-    assert_eq!((r.seen.last().unwrap().as_str(), r.core.take_back(s).text.as_str()), ("4 end Cancelled \"cannot write the session log; check disk space and directory permissions\"", "日志没了😀停住"));
+    assert_eq!((r.seen.last().unwrap().as_str(), r.core.take_back(s).flat().as_str()), ("4 end Cancelled \"cannot write the session log; check disk space and directory permissions\"", "日志没了😀停住"));
 }
 
 /// 忙着的时候又说了一句，前一句这时才知道没写成：两句照先后一起还。落在两句中间的回报照写，人说的不会被它顶掉。
@@ -2871,7 +2887,7 @@ fn words_said_after_a_lost_line_come_back_together_with_it() {
         r.pump(ended);
         r.idle_for(30);
         assert_eq!(r.seen.iter().filter(|l| l.contains(" end ")).collect::<Vec<_>>(), ["0 end EndTurn \"cannot write the session log; check disk space and directory permissions\""], "{note}");
-        let back = r.core.take_back(s);
+        let back = r.core.take_back(s).one();
         assert_eq!((back.text.as_str(), back.images.as_str()), ("先说的[图片 1]😀\n\n后说的，结尾是中文", images), "{note}");
         assert!(r.core.sessions[i].unsaved.is_empty());
     }
@@ -2912,7 +2928,7 @@ fn a_line_lost_after_a_command_is_said_when_the_turn_is_stopped() {
         r.spin(|_, seen| seen.last().unwrap().contains("cannot write"));
         r.idle_for(30);
         assert_eq!(r.seen.iter().filter(|l| l.contains(" end ")).collect::<Vec<_>>(), want, "{said} {known}");
-        assert!(r.core.take_back(s).text.is_empty() && r.core.sessions[s.0 as usize].unsaved.is_empty());
+        assert!(r.core.take_back(s).flat().is_empty() && r.core.sessions[s.0 as usize].unsaved.is_empty());
     }
 }
 
@@ -3087,11 +3103,11 @@ fn a_line_that_cannot_be_written_ends_the_turn_and_the_next_one_goes_on() {
     for stuck in [false, true] {
         // 回答写不下：报错，它要的命令没有跑。
         assert_eq!(turn(&mut r, "要长的", stuck), FAILED, "{stuck}");
-        assert_eq!(r.core.take_back(s).text, "", "这一句写进去了");
+        assert_eq!(r.core.take_back(s).flat(), "", "这一句写进去了");
         assert!(!r.dir.join("work/ran").exists());
         // 自己说的一句写不下：一样报错。
         assert_eq!(turn(&mut r, &"人说的长话😀".repeat(1000), stuck), FAILED, "{stuck}");
-        assert!(r.core.take_back(s).text == "人说的长话😀".repeat(1000), "没写进去的还给人");
+        assert!(r.core.take_back(s).flat() == "人说的长话😀".repeat(1000), "没写进去的还给人");
         // 放得下的照常说；请求里没有丢掉的那些。换一家来看：没写成的那一句，请求可能已经发了一截，机器忙时原来那家这会儿才收到。
         let clean = fresh();
         r.core.conf.route_mut().url = clean.url();
@@ -3109,7 +3125,7 @@ fn a_line_that_cannot_be_written_ends_the_turn_and_the_next_one_goes_on() {
     r.spin(|_, seen| seen.last().unwrap() == "0 end Cancelled -");
     drop(stuck);
     r.spin(|_, seen| seen.last().unwrap() == FAILED);
-    assert_eq!((r.core.take_back(s).text.as_str(), r.turns_ended()), ("", n + 2));
+    assert_eq!((r.core.take_back(s).flat().as_str(), r.turns_ended()), ("", n + 2));
     disk::wait();
     assert_eq!(whole(&r)[12..], ["user", "end"]);
 
@@ -3156,7 +3172,7 @@ fn a_line_that_cannot_be_written_ends_the_turn_and_the_next_one_goes_on() {
     let seen = &mut r.seen;
     r.core.on_event(Event { token: K_KICK | s.0 }, &mut r.lp, &mut |s, u| note(seen, show(s, u)));
     assert_eq!(r.seen.last().unwrap(), "0 end Cancelled \"cannot write the session log; check disk space and directory permissions\"");
-    assert_eq!(r.core.take_back(s).text, "人说的长话😀".repeat(1000));
+    assert_eq!(r.core.take_back(s).flat(), "人说的长话😀".repeat(1000));
     assert_eq!(turn(&mut r, "短的一句", false), "0 end EndTurn -");
 
     // 只有最后的结束记录写不下：这一回合不算错，下一句（外面腾出了地方）也不算。
@@ -3306,7 +3322,7 @@ fn stopping_while_a_session_is_being_read_stops_only_what_was_said_to_it() {
     r.pump(|seen| !seen.is_empty());
     assert_eq!((&r.seen[..], fake.bodies().len()), (&["0 end Cancelled -".to_owned()][..], 1));
     assert_eq!(kinds(&r.log_lines(s)).iter().rev().take(2).collect::<Vec<_>>(), ["end", "user"]);
-    assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.text).as_deref(), Some("不说了，结尾是中文"));
+    assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("不说了，结尾是中文"));
 }
 
 #[test]
@@ -3320,7 +3336,7 @@ fn a_session_that_cannot_be_read_to_the_end_says_so_and_gives_the_words_back() {
     for back in ["话还在，结尾是中文", ""] {
         r.pump(|seen| !seen.is_empty());
         assert_eq!(core::mem::take(&mut r.seen), ["0 end EndTurn \"cannot read the session log\""]);
-        assert_eq!((r.core.take_back(s).text.as_str(), r.core.loading(s), r.core.busy(s)), (back, true, false));
+        assert_eq!((r.core.take_back(s).flat().as_str(), r.core.loading(s), r.core.busy(s)), (back, true, false));
         // 再打开的是同一个，再试一次。
         assert_eq!(r.core.load_session(&id, &mut r.lp).unwrap(), s);
     }

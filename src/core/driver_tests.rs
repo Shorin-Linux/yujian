@@ -750,9 +750,9 @@ fn signed_thoughts_go_back_and_every_request_continues_the_last() {
     assert!(!lines[4].contains(r#""reasoning":"""#), "没有字的思考不写：{}", lines[4]);
 
     // 撤回最后一回合再说，重开以后撤回再说：都和头一次一样。
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "三");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "三");
     r.ask(s, "三");
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "三");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "三");
     disk::wait();
     let id = r.core.id(s).to_owned();
     drop(core::mem::replace(&mut r.core, Core::with(Conf { data: r.dir.join("data"), ..Conf::default() })));
@@ -805,7 +805,7 @@ fn thoughts_between_calls_go_back_where_they_were() {
     // 重开以后问的一样。
     let id = r.core.id(s).to_owned();
     r.ask(s, "三");
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "三");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "三");
     disk::wait();
     drop(core::mem::replace(&mut r.core, Core::with(Conf { data: r.dir.join("data"), ..Conf::default() })));
     r.claude(&fake, "甲/m");
@@ -871,7 +871,7 @@ fn three_apis_take_turns_in_one_session() {
     assert_eq!(blocks(&bodies[4])[1..], ["assistant 字(答0😀)", "user 字(二)", "assistant 字(答1😀)", "user 字(三)", "assistant 字(chat 答)", "user 字(四)*", "assistant 字(答3😀)", "user 字(五)*"]);
     assert_eq!(items(&bodies[5])[1..5], ["assistant 答0😀", "user 二", "思考 想 密1", "回答 final_answer 答1😀"]);
     // 撤回两回合，再换回来说。
-    assert_eq!([(); 2].map(|_| r.core.undo(s, &mut r.lp).unwrap().text), ["六", "五"]);
+    assert_eq!([(); 2].map(|_| r.core.undo(s, &mut r.lp).unwrap().flat()), ["六", "五"]);
     r.claude(&fake, "甲/m");
     r.ask(s, "再");
     let last = blocks(&fake.bodies()[6]);
@@ -939,7 +939,7 @@ fn thoughts_come_back_when_the_compaction_is_undone() {
     disk::wait();
     r.ask(s, "四");
     assert_eq!(signs(4), [""; 0]);
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "四");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "四");
     assert!(r.core.undo(s, &mut r.lp).is_some());
     r.ask(s, "五");
     r.ask(s, "六");
@@ -1189,7 +1189,7 @@ fn a_refused_reply_is_dropped_and_explained() {
         // 用掉的照样记着。
         assert_eq!(r.log_lines(s).iter().filter(|l| l.contains("\"usage\"")).count(), 3);
         for back in ["三", "二"] {
-            assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, back);
+            assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), back);
         }
         r.ask(s, "四");
         assert_eq!(blocks(&fake.bodies()[3])[1..], ["assistant 思考(想 签0) 字(好)", "user 字(四)*"]);

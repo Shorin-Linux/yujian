@@ -118,7 +118,7 @@ impl Rig {
         } else {
             assert_eq!(self.log_lines(s), before);
         }
-        said.map(|s| s.text)
+        said.map(|s| s.flat())
     }
 
     pub fn redo(&mut self, s: SessionId) {
@@ -175,7 +175,7 @@ fn redo_asks_the_same_again_and_drops_the_first_answer() {
         assert_eq!((bodies.len(), &bodies[2 + 2 * n], &bodies[3 + 2 * n]), (4 + 2 * n, &bodies[2], &bodies[3]), "两次请求都逐字节一样");
     }
     // 又撤回来，贴的字、图还是贴的。
-    let said = r.core.undo(s, &mut r.lp).unwrap();
+    let said = r.core.undo(s, &mut r.lp).unwrap().one();
     assert_eq!((said.text.as_str(), said.pasted, said.images.as_str()), (text, vec![(9, text.len(), 0)], images));
     r.same_reopened(s);
 }
@@ -287,6 +287,7 @@ fn the_latest_words_go_only_once_they_were_changed() {
     r.settle(s);
     let lines = r.log_lines(s);
     let (at, said) = r.core.latest(s).unwrap();
+    let said = said.one();
     assert_eq!((said.text.as_str(), said.pasted, said.images.as_str()), (text, vec![(9, text.len(), 0)], images));
     assert_eq!((r.log_lines(s), at.1), (lines.clone(), 5));
     assert!(r.core.edit(s, at, &mut r.lp) && !r.core.busy(s));
@@ -309,12 +310,12 @@ fn the_latest_words_go_only_once_they_were_changed() {
     let told = "{\"k\":\"user\",\"text\":\"看看，结尾是中文\"}\n{\"k\":\"assistant\",\"text\":\"好😀\"}\n{\"k\":\"user\",\"text\":\"命令结束了\",\"job\":\"j1\",\"title\":\"跑😀\",\"reason\":\"exited\",\"exit\":0,\"ms\":1}\n{\"k\":\"assistant\",\"text\":\"知道了\"}\n{\"k\":\"end\",\"reason\":\"completed\"}\n";
     let s = r.open_with(told.as_bytes());
     r.spin(|core, _| !core.loading(s));
-    assert_eq!(r.core.latest(s).unwrap().1.text, "看看，结尾是中文");
+    assert_eq!(r.core.latest(s).unwrap().1.flat(), "看看，结尾是中文");
     // 开循环的那一句。
     let opened = "{\"k\":\"user\",\"text\":\"看，结尾是中文\",\"typed\":\"/loop 5m 看😀\",\"woke\":\"t7\",\"pace\":\"5m\"}\n{\"k\":\"assistant\",\"text\":\"好😀\"}\n{\"k\":\"end\",\"reason\":\"completed\"}\n";
     let s = r.open_with(opened.as_bytes());
     r.spin(|core, _| !core.loading(s));
-    assert_eq!(r.core.latest(s).unwrap().1.text, "/loop 5m 看😀");
+    assert_eq!(r.core.latest(s).unwrap().1.flat(), "/loop 5m 看😀");
 }
 
 /// 撤掉中途插的一句、改一改再说，模型还没做事就打断：和平常一样撤得回来，前面的步骤留着。回答说到一半时插的不撤。
@@ -342,7 +343,7 @@ fn what_was_said_after_undoing_the_middle_of_a_turn_can_be_withdrawn() {
         r.core.cancel(s, &mut r.lp);
         r.settle(s);
         let before = r.log_lines(s);
-        assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.text).as_deref(), Some("插的，改过😀"));
+        assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("插的，改过😀"));
         r.undone(s, &before);
         r.same_reopened(s);
     }
@@ -522,7 +523,7 @@ fn a_wakeup_that_is_gone_is_told_once_with_the_next_words() {
     assert_eq!([r.undo(s), r.undo(s)], [Some("再说".into()), Some("现在呢".into())]);
     assert_eq!(told(&mut r, s, "又问"), stopped);
     r.redo(s);
-    assert_eq!(r.log_lines(s).iter().filter(|l| l.contains("The user stopped this.")).count(), 3, "重做的带着原来那一行，不多说一遍");
+    assert_eq!(r.log_lines(s).iter().filter(|l| l.contains("The user stopped this.")).count(), 4, "停的时候记下的一行，说了两次、重做一次：重做的带着原来那一行，不多说一遍");
     // 约它的那一句也撤掉了。
     assert_eq!([r.undo(s), r.undo(s)], [Some("又问".into()), Some("约一个".into())]);
     assert_eq!(told(&mut r, s, "现在呢"), []);
@@ -640,7 +641,7 @@ fn words_sent_along_with_what_was_stopped_can_be_withdrawn() {
                 r.settle(s);
                 let before = r.log_lines(s);
                 assert_eq!(kinds(&before[n..]), [&["user"][..], &["user", "user"][..along], &["end"]].concat(), "{what} {reopen}");
-                assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.text).as_deref(), Some("别回，结尾是中文"), "{what} {reopen}");
+                assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("别回，结尾是中文"), "{what} {reopen}");
                 assert_eq!(r.undone(s, &before), n);
                 r.same_reopened(s);
                 assert!(r.core.withdraw(s, &mut r.lp).is_none(), "撤过了");
@@ -684,7 +685,7 @@ fn a_wakeup_is_found_again_after_the_log_was_cut_from_outside() {
     let all = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, all.split_inclusive('\n').skip(9).collect::<String>()).unwrap();
     // 这一下才重读日志，撤之前的行号对不上。
-    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.text).as_deref(), Some("后一句，结尾是中文"));
+    assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.flat()).as_deref(), Some("后一句，结尾是中文"));
     assert!(r.core.sessions[0].wake.is_some());
     assert_eq!(r.undo(s).as_deref(), Some("约一个"));
     assert!(r.core.sessions[0].wake.is_none());
@@ -859,7 +860,7 @@ fn undo_and_redo_in_any_order_leave_what_reopening_would() {
                     stop(&mut r, s, None);
                     let before = r.log_lines(s);
                     if let Some(said) = r.core.withdraw(s, &mut r.lp) {
-                        assert_eq!((said.text, r.undone(s, &before)), (format!("说错了 {step}😀"), n));
+                        assert_eq!((said.flat(), r.undone(s, &before)), (format!("说错了 {step}😀"), n));
                         met[6] += 1;
                         met[7] += (before.len() > n + 2) as usize;
                     }
@@ -982,10 +983,10 @@ fn a_withdrawal_that_could_not_be_written_is_written_later() {
             assert!(r.core.redo(s, &mut r.lp));
         }
         for said in ["只有一份的😀", "前面的一轮"].iter().take(times) {
-            assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, *said);
+            assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), *said);
         }
         r.settle(s);
-        assert_eq!(r.core.take_back(s).text, if times == 0 { "只有一份的😀" } else { "" });
+        assert_eq!(r.core.take_back(s).flat(), if times == 0 { "只有一份的😀" } else { "" });
         read_only(&mut r, false);
         r.talk(s, "只有一份的😀");
         let sent = fake.bodies().pop().unwrap();
@@ -1021,7 +1022,7 @@ fn taking_words_back_reads_a_few_lines_however_long_the_session_is() {
     assert!(opened < 200, "打开读了 {opened} 次");
     for (said, now) in [(1999, 1997), (1998, 1997), (1997, 1996), (1996, 1994)] {
         let before = reads();
-        assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.text), Some(format!("第 {said} 句")));
+        assert_eq!(r.core.undo(s, &mut r.lp).map(|w| w.flat()), Some(format!("第 {said} 句")));
         let n = reads() - before;
         assert!(n < 20, "撤回第 {said} 句读了 {n} 次");
         assert_eq!(r.core.sessions[s.0 as usize].facts, ["The local machine runs 甲.", "", "", &format!("<env time=\"第 {now} 刻😀\"/>"), "", "<model name=\"乙\"/>"]);

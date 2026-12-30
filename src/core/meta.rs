@@ -320,7 +320,7 @@ fn like(name: &str, pat: &str) -> bool {
 #[cold]
 fn letter(name: &str) -> bool {
     let n = name.strip_prefix('.').and_then(#[cold] |n| n.strip_suffix(".tmp")).unwrap_or(name);
-    door::stamp(name).is_some() || n == "handover.refused" || n.find('-') == Some(16) && n[17..].find('-') == Some(8) && like(n, "~-~-#.json")
+    door::stamp(name).is_some() || n == "handover.refused" || name.strip_prefix('.').unwrap_or(name) == door::STOPPED || n.find('-') == Some(16) && n[17..].find('-') == Some(8) && like(n, "~-~-#.json")
 }
 
 /// 会话的目录里，和里面的几个目录里，哪些是程序自己写的，照删的先后。`attachments` 放会话里的命令存下的图片，旧版放贴进来的，名字什么样的都有。

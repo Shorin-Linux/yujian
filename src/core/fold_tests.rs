@@ -855,7 +855,7 @@ fn words_taken_back_right_after_a_compaction_take_it_with_them() {
     t.asked(false, 3);
     t.cancel();
     assert_eq!(kinds(&t.r.log_lines(t.s))[5..].join(" "), "user compact end");
-    assert_eq!(t.r.core.withdraw(t.s, &mut t.r.lp).map(|s| s.text).as_deref(), Some("第二句😀"));
+    assert_eq!(t.r.core.withdraw(t.s, &mut t.r.lp).map(|s| s.flat()).as_deref(), Some("第二句😀"));
     assert_eq!((body(t.r.core.log(t.s)), t.folds().len()), (before, 0));
     t.r.same_reopened(t.s);
 }
@@ -1161,7 +1161,7 @@ fn l2_by_hand_what_is_waiting_can_go_out_at_once() {
     t.r.pump(|seen| seen.iter().any(|l| l.starts_with("0 user ")));
     assert_eq!(t.r.seen[..2], ["0 end Cancelled -", "0 user \"不等了😀\""]);
     t.cancel();
-    assert_eq!((t.folds().len(), t.r.core.take_back(t.s).text.as_str()), (0, ""));
+    assert_eq!((t.folds().len(), t.r.core.take_back(t.s).flat().as_str()), (0, ""));
 }
 
 /// l3：带要求的，换了够不够都写一次，要求在指令里。
@@ -1343,7 +1343,7 @@ fn by_hand_without_a_key_nothing_is_sent() {
     t.r.core.prompt(t.s, "等的时候说的😀", &mut t.r.lp);
     t.rest();
     assert!(t.r.seen.len() == 1 && t.r.seen[0].starts_with("0 end EndTurn \"no valid key"), "{:?}", t.r.seen);
-    assert_eq!(t.r.core.take_back(t.s).text, "等的时候说的😀");
+    assert_eq!(t.r.core.take_back(t.s).flat(), "等的时候说的😀");
     t.untouched();
     assert!(t.compact(""));
     t.rest();
@@ -1451,7 +1451,7 @@ fn stopping_a_compaction_by_hand_leaves_nothing() {
             t.r.core.cancel(t.s, &mut t.r.lp);
         }
         t.rest();
-        assert_eq!((t.at(), t.r.core.take_back(t.s).text.as_str(), t.r.seen.as_slice()), (At::None, "等的时候说的😀", &["0 end Cancelled -".to_string()][..]));
+        assert_eq!((t.at(), t.r.core.take_back(t.s).flat().as_str(), t.r.seen.as_slice()), (At::None, "等的时候说的😀", &["0 end Cancelled -".to_string()][..]));
         t.gate.give(0, summary("来晚了😀"));
         t.r.idle_for(50);
         assert_eq!(t.r.log_lines(t.s), before);
@@ -3276,6 +3276,7 @@ fn the_background_request_goes_out_even_when_the_answer_was_already_there() {
     let _ = std::fs::remove_file(t.r.dir.join("work/go"));
     // 后台那一份先接上（地址是 IP，不用解析），没轮到以前不说话；主请求是第二条。
     *t.fake.hasty.lock().unwrap() = [vec![], told(5000, call_reply(&[("go", "shell", &gated("echo 好了"))]))].into();
+    let before = t.sent().0.len();
     t.r.core.prompt(t.s, "接着干", &mut t.r.lp);
     t.r.spin(|core, _| core.sessions[0].gist.is_some() && matches!(core.sessions[0].st, St::Req(_)));
     let t0 = fmt::mono_ms();
@@ -3283,9 +3284,10 @@ fn the_background_request_goes_out_even_when_the_answer_was_already_there() {
         assert!(fmt::mono_ms() - t0 < 60_000, "没有接上");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    // 命令还停着，没有下一次主请求。
     t.asked(true, 1);
-    assert!(matches!(t.r.core.sessions[0].st, St::Tool(_)), "{:?}", t.r.seen);
+    // 请求发完先回一趟循环，回答到下一圈才读：后台那一份这时多半已经到了，先等命令起来。命令还停着，没有下一次主请求。
+    t.r.spin(|core, _| matches!(core.sessions[0].st, St::Tool(_)));
+    assert_eq!(t.sent().0.len(), before + 1, "{:?}", t.r.seen);
     t.finish();
 }
 
@@ -3563,7 +3565,7 @@ fn interrupting_at_once_gives_the_words_back_after_a_merge() {
     let whole = std::fs::read(t.r.log_path(t.s)).unwrap();
     t.cancel();
     assert_eq!(t.earlies().len(), 1);
-    assert_eq!(t.r.core.withdraw(t.s, &mut t.r.lp).map(|w| w.text).as_deref(), Some("刚发出去的一句😀"));
+    assert_eq!(t.r.core.withdraw(t.s, &mut t.r.lp).map(|w| w.flat()).as_deref(), Some("刚发出去的一句😀"));
     t.r.same_reopened(t.s);
     let ends = |r: &Rig, s: SessionId| kinds(&r.log_lines(s)).split_off(kinds(&r.log_lines(s)).len() - 3);
     let s = t.r.open_with(&whole);
@@ -4307,7 +4309,7 @@ fn undoing_a_compaction_after_a_switch_counts_the_rows_again() {
     t.rest();
     t.switch(("大", 1_000_000));
     assert!(t.agrees() < real / 4);
-    assert_eq!(t.r.core.undo(t.s, &mut t.r.lp).map(|s| s.text).as_deref(), Some(""));
+    assert_eq!(t.r.core.undo(t.s, &mut t.r.lp).map(|s| s.flat()).as_deref(), Some(""));
     assert!(t.agrees().abs_diff(real) < real / 50, "{} {real}", t.agrees());
 }
 

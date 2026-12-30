@@ -317,7 +317,7 @@ fn an_interrupt_during_the_wait_stops_at_once_and_leaves_what_a_plain_interrupt_
         assert_eq!(kinds(&r.log_lines(s)), if half { &["user", "assistant", "end"][..] } else { &["user", "end"] });
         assert!(r.core.retrying(s).is_none());
         // 什么都还没回答的，那一句可以撤回来。
-        assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.text), (!half).then(|| "说，结尾是中文".to_owned()));
+        assert_eq!(r.core.withdraw(s, &mut r.lp).map(|w| w.flat()), (!half).then(|| "说，结尾是中文".to_owned()));
         // 重试的那个定时器没有留下：再说一句只有一次请求。
         r.core.second_ms = 1;
         turn(&mut r, s, "再说");

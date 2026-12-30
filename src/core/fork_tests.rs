@@ -203,7 +203,7 @@ fn a_fork_opened_again_counts_only_its_own_rows() {
     assert!(next.starts_with(head) && next.contains("接着😀"), "{next}");
     // 撤一句、再撤整件任务，到头了。
     let n = r.core.log(k).len();
-    assert_eq!(r.core.undo(k, &mut r.lp).map(|s| s.text).as_deref(), Some("说：接着😀"));
+    assert_eq!(r.core.undo(k, &mut r.lp).map(|s| s.flat()).as_deref(), Some("说：接着😀"));
     assert!(r.core.undo(k, &mut r.lp).is_some());
     assert!(r.core.undo(k, &mut r.lp).is_none(), "分叉以前的不撤");
     assert!(r.core.log(k).len() > n && r.core.log(k).entries()[..own].iter().any(|e| e.kind == log::USER));

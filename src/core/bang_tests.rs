@@ -141,8 +141,8 @@ fn interrupting_ones_own_command_keeps_what_it_printed_and_gives_the_rest_back()
     assert_eq!((kinds(&lines), fake.bodies().len()), (vec!["user".to_string(), "end".into()], 0));
     let block = r#"<user-shell reason=\"interrupted\">\n$ echo $$ > pid; echo 开始😀; sleep 300; echo 不该有\n开始😀\nKilled by signal 9.\n</user-shell>\n"#;
     assert_eq!(plain(&lines[0]), format!(r#"{{"k":"user","text":"{block}","shell":"{cmd}","signal":9,"ms":N,"reason":"interrupted","output":"开始😀\n""#));
-    let back = r.core.take_back(s);
-    assert_eq!((back.text.as_str(), back.bang), ("echo 排着的\n\n也不发，结尾是中文", true));
+    let back: Vec<_> = r.core.take_back(s).into_iter().map(|b| (b.text, b.bang)).collect();
+    assert_eq!(back, [("echo 排着的".to_owned(), true), ("也不发，结尾是中文".to_owned(), false)]);
     assert!(r.core.withdraw(s, &mut r.lp).is_none());
     r.seen.clear();
     r.core.prompt(s, "怎么停了", &mut r.lp);
@@ -150,10 +150,10 @@ fn interrupting_ones_own_command_keeps_what_it_printed_and_gives_the_rest_back()
     let sent = fake.bodies()[0].clone();
     assert!(sent.contains("Killed by signal 9.") && sent.contains("怎么停了"));
     let before = r.log_lines(s);
-    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().text, "怎么停了");
+    assert_eq!(r.core.undo(s, &mut r.lp).unwrap().flat(), "怎么停了");
     assert_eq!(r.undone(s, &before), 2);
     let before = r.log_lines(s);
-    let back = r.core.undo(s, &mut r.lp).unwrap();
+    let back = r.core.undo(s, &mut r.lp).unwrap().one();
     assert_eq!((back.text.as_str(), back.bang), (cmd, true));
     assert!(r.log_lines(s).len() == before.len() + 1);
 }
@@ -221,7 +221,7 @@ fn redoing_sends_the_same_result_and_a_reopened_session_knows_it_was_a_command()
     let t = r.open_with(log.as_bytes());
     r.spin(|core, _| !core.loading(t));
     assert_eq!((r.core.title(t), r.core.log(t).entries()[0].flags & log::SHELL), ("ls 目录", log::SHELL));
-    let back = r.core.undo(t, &mut r.lp).unwrap();
+    let back = r.core.undo(t, &mut r.lp).unwrap().one();
     assert_eq!((back.text.as_str(), back.bang), ("ls 目录", true));
 }
 
@@ -251,16 +251,15 @@ fn a_command_that_cannot_start_is_recorded_and_one_said_too_early_waits() {
     assert!(field(line, &["text"]).ends_with(&format!("$ echo 跑不了\n{why}Exit status 127.\n</user-shell>\n")));
 }
 
-/// 几句合成一份还给人：头一句是命令的，整份是命令，后面的命令前面写着 `!`；头一句是话的，整份是话。贴的位置跟着挪。
+/// 几句话接成一句：中间隔一个空行，贴的位置跟着挪；只有一条命令的还是命令。
 #[test]
-fn commands_and_words_put_together_keep_what_was_typed() {
+fn words_put_together_keep_where_the_pasted_ones_are() {
     let put = |all: Vec<Said>| {
         let s = joined(all);
         (s.bang, s.text, s.pasted)
     };
-    let pasted = |text: &str, bang| Said { text: text.into(), pasted: vec![(0, text.len(), 0)], bang, ..Said::default() };
-    assert_eq!(put(vec![bang("ls"), bang("pwd😀"), pasted("话", false)]), (true, "ls\n\n!pwd😀\n\n话".into(), vec![(14, 17, 0)]));
-    assert_eq!(put(vec![pasted("话", false), pasted("ls", true)]), (false, "话\n\n!ls".into(), vec![(0, 3, 0), (6, 8, 0)]));
+    let pasted = |text: &str| Said { text: text.into(), pasted: vec![(0, text.len(), 0)], ..Said::default() };
+    assert_eq!(put(vec![pasted("话"), Said { text: "乙😀".into(), ..Said::default() }, pasted("丙")]), (false, "话\n\n乙😀\n\n丙".into(), vec![(0, 3, 0), (14, 17, 0)]));
     assert_eq!(put(vec![bang("ls")]), (true, "ls".into(), vec![]));
 }
 

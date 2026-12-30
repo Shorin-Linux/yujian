@@ -99,7 +99,7 @@ fn a_session_is_made_by_the_first_words_and_can_be_found_from_then_on() {
         disk::wait();
         r.pump(ended);
         assert_eq!((r.seen.last().unwrap().as_str(), fake.bodies().len()), ("0 end EndTurn \"cannot write the session log; check disk space and directory permissions\"", sent as usize));
-        let back = r.core.take_back(quiet);
+        let back = r.core.take_back(quiet).one();
         assert_eq!((&*back.text, back.pasted), (said, vec![(20, 26, 0)]), "贴的还是那一段");
     }
     std::fs::remove_file(r.dir.join("data")).unwrap();

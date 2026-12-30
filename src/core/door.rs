@@ -25,6 +25,9 @@ use crate::base::{fmt, fsx, json, sys};
 
 pub const INBOX: &str = "inbox";
 
+/// 收件目录里的这个文件记着人停下会话的时候（`/stop`）排着、还没有读的几封信，一行一个文件名：重开以后不为它们开回合。旧版不看它，照旧开。
+pub const STOPPED: &str = "stopped";
+
 /// 一封到了的信。
 pub struct Letter {
     /// 原文比 [`Letter::head`] 长的才有，一直开着：别处把它删了也读得完。
@@ -39,7 +42,7 @@ pub struct Letter {
     pub hops: u32,
     /// 日志那一行里多记的几格（见 [`log::user_with`]）。
     pub tail: String,
-    /// 上一次没有写进日志的：不为它开回合，跟着下一次请求走。
+    /// 上一次没有写进日志的、停下的时候就排着的（见 [`STOPPED`]）：不为它开回合，跟着下一次请求走。
     pub quiet: bool,
     /// 打开子代理的会话时就在的，见 [`super::Core::load_session`]。
     pub old: bool,
@@ -71,25 +74,55 @@ pub fn stamp(name: &str) -> Option<(bool, i32)> {
     Some((whole.is_none(), i32::try_from(fmt::parse_u64(pid)?).ok()?))
 }
 
-/// 目录 `dir` 里的信，照先后；看不了的是 `None`。没有写完就没了的顺手删掉。
+/// 目录 `dir` 里的信，照先后；看不了的是 `None`。没有写完就没了的顺手删掉。有 [`STOPPED`] 的记进 `held`。
 #[cold]
 #[inline(never)]
-fn letters(dir: &Path) -> Option<Vec<String>> {
+fn letters(dir: &Path, held: &mut bool) -> Option<Vec<String>> {
     let mut all: Vec<String> = Vec::new();
     for name in fsx::names(dir).ok()? {
         match stamp(&name) {
             Some((true, _)) => all.insert(all.partition_point(#[cold] |n| *n < name), name),
             Some((false, pid)) if sys::dead(pid) => drop(fsx::unlink(&dir.join(&*name), false)),
+            None => *held |= name == STOPPED,
             _ => {}
         }
     }
     Some(all)
 }
 
+/// 人停下了会话 `dir`，`names`（一行一个）这几封还排着：记下来，换掉以前停的时候记的（那几封没有读的也在里面）。写不成的当作没有记，重开以后照旧为它们
+/// 开回合。`names` 是 `None` 的是关门：把套接字的文件删掉。`out` 是会话的日志：做完以前不放开它的锁。
+#[lean]
+pub fn settle(dir: &Path, out: Arc<Out>, names: Option<String>) {
+    let (sock, inbox) = (dir.join("sock"), dir.join(INBOX));
+    disk::task(Box::new(#[cold] move || {
+        let _ = match names {
+            Some(all) => fsx::write_atomic(&inbox.join(STOPPED), &inbox.join(".stopped"), all.as_bytes()),
+            None => fsx::unlink(&sock, false),
+        };
+        drop(out);
+    }));
+}
+
+/// `inbox` 的 [`STOPPED`] 里记着 `name`；读不懂的当作没有。
+#[lean]
+fn was_held(inbox: &Path, name: &str) -> bool {
+    let all = std::fs::read_to_string(inbox.join(STOPPED)).unwrap_or_default();
+    all.split('\n').any(#[cold] |n| n == name)
+}
+
+/// [`STOPPED`] 里记着的都不在 `names` 里了，是都交出去了：删掉它。
+#[lean]
+fn let_go(inbox: &Path, names: &[String]) {
+    if !names.iter().any(#[cold] |n| was_held(inbox, n)) {
+        let _ = fsx::unlink(&inbox.join(STOPPED), false);
+    }
+}
+
 /// 会话 `dir` 有几封信还没有读。
 #[lean]
 pub fn unread(dir: &Path) -> usize {
-    letters(&dir.join(INBOX)).unwrap_or_default().len()
+    letters(&dir.join(INBOX), &mut false).unwrap_or_default().len()
 }
 
 /// 现在写的一封信叫什么。
@@ -394,7 +427,11 @@ impl Door {
                 self.found().letters.push(Letter { quiet: true, ..l });
             }
         }
-        let Some(names) = letters(&inbox) else { return sys::spent() };
+        let mut held = false;
+        let Some(names) = letters(&inbox, &mut held) else { return sys::spent() };
+        if held {
+            let_go(&inbox, &names);
+        }
         for name in names {
             if self.found().seen.contains(&name) {
                 continue;
@@ -414,6 +451,7 @@ impl Door {
             // 一次都还没有说过要看，是打开的时候当场看的这一遍。
             if let Some(l) = &mut letter {
                 l.old = f.asked == 0;
+                l.quiet = held && was_held(&inbox, &name);
             }
             f.seen.push(name);
             f.letters.extend(letter);

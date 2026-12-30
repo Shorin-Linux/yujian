@@ -796,7 +796,7 @@ impl Core {
         let kid = &mut self.kids[k];
         kid.end(how);
         let at = kid.at;
-        self.stop(SessionId(at), lp);
+        self.wind_down(SessionId(at), lp);
         // 停好了要看一遍。
         lp.timer(0, super::K_KICK | at);
     }

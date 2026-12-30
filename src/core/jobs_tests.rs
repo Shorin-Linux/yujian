@@ -747,7 +747,7 @@ fn stopping_everything_ends_the_turn_its_commands_and_the_wakeup() {
     assert!(!r.core.busy(s) && r.ends(s) == 1 && r.core.standing(s) == (0, None) && !r.lp.armed(K_WAKE | s.0));
     pids.iter().for_each(|&p| r.reaped(p));
     assert!(alive(kept));
-    assert_eq!((r.core.take_back(s).text, fake.bodies().len(), r.reports(s).len()), ("排着的话".into(), 1, 0));
+    assert_eq!((r.core.take_back(s).flat(), fake.bodies().len(), r.reports(s).len()), ("排着的话".into(), 1, 0));
     // 没有可停的了。
     let before = r.log_lines(s);
     assert!(!r.core.stop(s, &mut r.lp));

@@ -147,7 +147,7 @@ fn a_slow_disk_holds_back_only_the_words() {
     assert_eq!((r.waiting(s).as_str(), r.core.opening(s)), ("先说的，结尾是中文\n\n又说的😀", false));
     // 打断：当场停，话还给人，日志里什么都没有。
     r.stops_at_once(s);
-    assert_eq!((r.core.take_back(s).text.as_str(), r.core.log(s).len()), ("先说的，结尾是中文\n\n又说的😀", 0));
+    assert_eq!((r.core.take_back(s).flat().as_str(), r.core.log(s).len()), ("先说的，结尾是中文\n\n又说的😀", 0));
     assert!(r.core.withdraw(s, &mut r.lp).is_none() && !r.dir.join("data/sessions").join(r.core.id(s)).join("log.jsonl").exists());
     // 再说：等它读完才发，两句并成一句。那一次没有人要的读好了，不会混进来。
     r.core.prompt(s, "再说😀", &mut r.lp);
@@ -426,7 +426,7 @@ fn words_with_nowhere_to_go_back_to_are_written_down() {
     drop(hold);
     let lines = r.log_lines(s);
     assert_eq!((kinds(&lines), field(&lines[0], &["text"]), field(&lines[1], &["reason"])), (vec!["user".into(), "end".into()], "编辑器里说的😀".into(), "interrupted".into()));
-    assert_eq!((r.core.take_back(s).text.as_str(), r.given(s).len(), fake.bodies().len()), ("", 0, 0));
+    assert_eq!((r.core.take_back(s).flat().as_str(), r.given(s).len(), fake.bodies().len()), ("", 0, 0));
     r.talk(s, "接着");
     let body = &fake.bodies()[0];
     assert!(body.contains("编辑器里说的😀") && blocks(body) == 2 && r.given(s) == [2], "{body}");
@@ -443,7 +443,7 @@ fn words_sent_without_waiting_get_the_memory_with_the_next_ones() {
     std::thread::sleep(std::time::Duration::from_millis(110));
     r.core.send_now(s, &mut r.lp);
     r.pump(|seen| seen.iter().any(|l| l.contains(" end EndTurn")));
-    assert_eq!((blocks(&fake.bodies()[0]), r.core.take_back(s).text.as_str()), (0, ""));
+    assert_eq!((blocks(&fake.bodies()[0]), r.core.take_back(s).flat().as_str()), (0, ""));
     drop(hold);
     r.talk(s, "下一句");
     assert_eq!((r.given(s).len(), blocks(&fake.bodies()[1])), (1, 2));

@@ -64,7 +64,7 @@ impl Core {
     pub fn held_words(&self) -> String {
         let mut all: Vec<&str> = Vec::new();
         for s in &self.sessions {
-            all.push(&s.back.text);
+            all.extend(s.back.iter().map(|b| &*b.text));
             all.extend(s.pending.iter().map(|p| &*p.text));
             all.extend(s.unsaved.iter().map(|u| &*u.1.text));
             all.extend(s.notes.iter().filter_map(|n| if let Words::Here(t) = &n.words { Some(&**t) } else { None }));

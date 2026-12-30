@@ -27,7 +27,7 @@ const THEIRS: [&str; 13] = [
     "log.jsonl.migrating",
 ];
 /// 一个会话自己的几个文件，照删的先后（`jobs`、`inbox` 里的几个不论先后）。
-const OURS: [&str; 8] = ["jobs/j1.out", "jobs/j22.out", "inbox/1766233800000000-1.json", "inbox/.1766233800000001-22.json", "sock", "meta.json", "meta.json.tmp", "log.jsonl"];
+const OURS: [&str; 10] = ["jobs/j1.out", "jobs/j22.out", "inbox/1766233800000000-1.json", "inbox/.1766233800000001-22.json", "inbox/stopped", "inbox/.stopped", "sock", "meta.json", "meta.json.tmp", "log.jsonl"];
 
 /// 建出 `files` 里的几个，名字以 `/` 结尾的是目录。日志里是一句话，`meta.json` 里没有标题，要照日志补。
 fn make(dir: &Path, files: &[&str]) {
@@ -135,14 +135,14 @@ fn cut_off_after_any_step_the_session_is_whole_or_gone() {
         assert!(!erase(&dir, Vec::new()).unwrap() && !dir.exists(), "做完了 {done} 步");
     }
     // 停在哪一步，它后面的都没有动：删不掉的先换成一个不空的目录。
-    for stuck in 5..7 {
+    for stuck in 7..9 {
         make(&dir, &OURS);
         make(&dir, &THEIRS);
         fs::remove_file(dir.join(OURS[stuck])).unwrap();
         make(&dir, &[&format!("{}/占着", OURS[stuck])]);
         assert!(erase(&dir, Vec::new()).is_err());
         assert_eq!(fs::read_to_string(dir.join("log.jsonl")).unwrap(), SAID, "日志在最后");
-        assert_eq!((dir.join("meta.json").exists(), dir.join("jobs").exists() || dir.join("inbox").exists() || dir.join("sock").exists()), (stuck == 5, false));
+        assert_eq!((dir.join("meta.json").exists(), dir.join("jobs").exists() || dir.join("inbox").exists() || dir.join("sock").exists()), (stuck == 7, false));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

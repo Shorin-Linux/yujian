@@ -729,6 +729,92 @@ fn a_message_taken_back_outlives_compacting_and_reopening() {
     assert_eq!(r.mail(s).len(), 2, "撤掉的一行、再给的一行");
 }
 
+/// `/stop` 的时候还排着的信，重开以后不为它们开回合，人说了话一起交，一封也不丢、不重；关着的时候新到的照旧叫醒，带着它们一起走。停了又来、
+/// 再停一次的，两封都记着。记的那个文件坏了、写不成的，照旧开。
+#[test]
+fn letters_that_waited_when_everything_was_stopped_wait_for_the_person() {
+    let fake = serve(|req, _| {
+        let (role, said) = last_message(&body_of(req));
+        Canned::whole(if role == "user" && said.ends_with("等着") { call_reply(&[("c1", "shell", &shell_args("echo; sleep 300", ""))]) } else { text_reply("好😀") })
+    });
+    let mut r = rig("m-stopped", &fake, false);
+    // 命令跑着的时候来了头一封，停下；第二封刚排进来，还没有开回合，又停一次。
+    let waiting = |r: &mut Rig| {
+        let s = r.chat("你好");
+        r.core.prompt(s, "等着", &mut r.lp);
+        let n = r.seen.len();
+        r.spin(|_, seen| started(&seen[n..]));
+        r.letter(s, "头一封");
+        assert!(r.core.stop(s, &mut r.lp));
+        r.settle(s);
+        r.post(s, "第二封😀");
+        r.spin(|core, _| core.sessions[s.0 as usize].notes.len() == 2);
+        assert!(r.core.stop(s, &mut r.lp));
+        r.idle_for(50);
+        disk::wait();
+        s
+    };
+    let texts = |r: &Rig, s| r.mail(s).into_iter().map(|m| m.2).collect::<Vec<_>>();
+    let [one, two, three] = ["头一封", "第二封😀", "关着时来的"].map(|t| wrapped("bbccddee", t));
+    let s = waiting(&mut r);
+    let was = r.inbox(s);
+    assert_eq!((was.len(), was[2].as_str(), r.mail(s).len()), (3, "stopped", 0));
+    assert_eq!(std::fs::read_to_string(r.home(s).join("inbox/stopped")).unwrap(), format!("{}\n{}\n", was[0], was[1]));
+    // 开两次都一样，什么都没有写。
+    let (sent, lines) = (fake.bodies().len(), r.log_lines(s));
+    let s = r.reopen(s);
+    r.idle_for(50);
+    let s = r.reopen(s);
+    r.idle_for(50);
+    assert_eq!((fake.bodies().len(), r.log_lines(s), r.inbox(s), r.core.busy(s), r.core.sessions[s.0 as usize].notes.len()), (sent, lines, was, false, 2));
+    r.talk(s, "接着说");
+    let said = last_message(fake.bodies().last().unwrap()).1;
+    assert!(said.contains("接着说") && said.ends_with(&[&*one, &two].concat()), "{said}");
+    disk::wait();
+    assert_eq!((texts(&r, s), r.inbox(s)), (vec![one.clone(), two.clone()], vec![]), "交出去了，记的那个文件也没有了");
+    let s = r.reopen(s);
+    r.idle_for(50);
+    assert_eq!((fake.bodies().len(), r.mail(s).len()), (sent + 1, 2));
+
+    // 关着的时候又来了一封：为它开回合。
+    let s = waiting(&mut r);
+    let sent = fake.bodies().len();
+    r.post(s, "关着时来的");
+    let s = r.reopen(s);
+    r.arrived(s, 3);
+    assert_eq!((texts(&r, s), r.inbox(s), fake.bodies().len()), (vec![one.clone(), two.clone(), three], vec![], sent + 1));
+
+    // 记的那个文件读不懂，或者写不成。
+    for broken in [true, false] {
+        let s = waiting(&mut r);
+        let at = r.home(s).join("inbox/stopped");
+        std::fs::remove_file(&at).unwrap();
+        if broken { std::fs::write(&at, b"\xff\xfe\n../../x\n").unwrap() } else { std::fs::create_dir(&at).unwrap() }
+        let s = r.reopen(s);
+        r.arrived(s, 2);
+        assert_eq!(texts(&r, s), [one.clone(), two.clone()]);
+    }
+
+    // 不是人停的（会话要关了、程序要退出了）：不记，重开以后照旧开。
+    let s = r.chat("你好");
+    r.core.prompt(s, "等着", &mut r.lp);
+    let n = r.seen.len();
+    r.spin(|_, seen| started(&seen[n..]));
+    r.letter(s, "头一封");
+    r.core.wind_down(s, &mut r.lp);
+    r.settle(s);
+    disk::wait();
+    assert_eq!((r.inbox(s).len(), r.mail(s).len()), (1, 0));
+    let s = r.reopen(s);
+    r.arrived(s, 1);
+
+    // 没有信排着的，不多写这个文件。
+    let s = r.chat("你好");
+    r.core.stop(s, &mut r.lp);
+    disk::wait();
+    assert_eq!(r.inbox(s), Vec::<String>::new());
+}
+
 /// 收到别的会话的信就回一封的假模型，除非信里说不用回；说「跑：…」的跑那一行命令。
 fn answerer(back: &'static str) -> Fake {
     serve(move |req, _| {

@@ -176,7 +176,7 @@ fn how_the_reply_stopped_decides_what_comes_next() {
         // 只有用量的那一行不算模型做过什么：刚说的话还拿得回来。
         if log == "user spent end" {
             assert_eq!(field(&lines[1], &["model"]), "供应商/模型");
-            assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().text, user);
+            assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().flat(), user);
         }
     }
 }
@@ -204,7 +204,7 @@ fn an_empty_reply_is_asked_again_with_a_word() {
     assert_eq!((retries(&r.seen).len(), r.seen.last().unwrap().as_str()), (2, "0 end EndTurn \"the reply was empty\""));
     assert!(last_message(&fake.bodies()[6]).1.ends_with(&format!("再来\n{}", prompt::REPLY_EMPTY)));
     r.same_reopened(s);
-    assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().text, "再来");
+    assert_eq!(r.core.withdraw(s, &mut r.lp).unwrap().flat(), "再来");
 }
 
 /// 最后一条消息：（谁说的，内容）。

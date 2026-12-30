@@ -90,6 +90,7 @@ pub fn recent(dir: &Path, n: u32, buf: &mut Vec<u8>, out: &mut String) -> Option
 /// 给会话目录 `dir` 里的下一条后台命令、太长的一份输出开文件。`last` 是用过的最大的编号：从它后面一个试起，文件已经有了的往上试。日志里只有
 /// 后台命令的编号，所以重开以后要看文件：早先的输出删掉了的，它的编号也不再用，告诉过 AI 的路径不会变成别的输出。
 /// 出错交回错误号。
+#[lean]
 pub fn create(dir: &Path, last: &mut u32) -> Result<(String, Arc<Out>), i32> {
     let errno = |e: &std::io::Error| e.raw_os_error().unwrap_or(0);
     let nameless = dir.as_os_str().is_empty();
