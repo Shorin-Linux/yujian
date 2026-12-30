@@ -139,7 +139,7 @@ fn last(s: &Session, io: &mut [u8]) -> String {
 /// 配置里有 `id` 这一家。
 #[lean]
 fn listed(c: &Conf, id: &str) -> bool {
-    index(&models::ids(c, &c.file("config.toml").unwrap_or_default()), b'\n', id).is_some()
+    index(&models::ids(c, &c.whole()), b'\n', id).is_some()
 }
 
 /// 第 `kind` 种设置行，换成了 `val`；强度回到默认的是空的，不写那一格。
@@ -471,7 +471,7 @@ impl Core {
     #[cold]
     pub fn models(&self, f: &mut models::Each) {
         let why = #[cold] |id: &str| self.looks.iter().find(|l| l.id == id).map_or("", |l| &l.why);
-        models::each(&self.conf, &self.conf.file("config.toml").unwrap_or_default(), &why, f);
+        models::each(&self.conf, &self.conf.whole(), &why, f);
     }
 
     /// 模型分级的三档交给 `f`：写法（`@flagship`）、填的模型（没有填的是空的）、为什么用不了。一档都没有填的，不用让人看到有这回事：都不交，
@@ -481,7 +481,7 @@ impl Core {
         if self.away() {
             return;
         }
-        let text = self.conf.file("config.toml").unwrap_or_default();
+        let text = self.conf.whole();
         // 先只看填了没有：没有用过它的人打开列表，不为它多做什么。
         if self.route(sid).tier == 0 && (1..=tier::COUNT).all(#[cold] |n| tier::model(&text, n).is_empty()) {
             return;
@@ -611,7 +611,7 @@ impl Core {
         }
         self.looks.retain(|l| l.run.is_some() || l.none && !l.why.is_empty());
         self.lost.clear();
-        let text = self.conf.file("config.toml").unwrap_or_default();
+        let text = self.conf.whole();
         for id in models::ids(&self.conf, &text).lines() {
             if models::stale(&self.conf, &text, id) {
                 self.look_up(id, false, lp);

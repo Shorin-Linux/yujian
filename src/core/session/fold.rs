@@ -725,8 +725,13 @@ impl Core {
         // 还没轮到它的，是域名解析好了。
         let Some(Gist { ask, wait, early, now, pick, usage, route, held: false, .. }) = gist.as_deref_mut() else { return };
         let Some(one) = ask else { return };
+        let asked = one.conn.asked();
         let (step, more) = one.step(log, io, tmp, Ear::Gist(pick));
         let Ask { conn, sse, reply, .. } = one;
+        // 发完了，同 [`Core::net`]：生成正文用过的不留着。
+        if !asked && conn.asked() {
+            lp.spent();
+        }
         let token = K_GIST | i as u32;
         // 说完了就收尾，不等它后面的用量。
         if step == Step::Pending && !reply.finished && !reply.done {
@@ -912,6 +917,7 @@ impl Core {
         if c.last || s.hand.is_some() {
             write_meta(s, &self.conf);
         }
+        lp.spent(); // 选哪几行、数长度、写那一行用过的，不和接着生成的请求叠在一起
         lp.timer(0, K_KICK | i as u32);
         let Some(fold) = c.fold else {
             if c.last {
@@ -932,6 +938,8 @@ impl Core {
         if wrote != Some(false) {
             sink(sid, &Update::Compacted { line: fold.at + 1, before: c.before, after: c.after });
         }
+        // 抄事实走到了启动的那一段：回合还长着，不留到它结束。
+        crate::base::split::settled();
         if s.hand.is_none() {
             return;
         }

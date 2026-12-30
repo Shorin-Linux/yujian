@@ -4,6 +4,9 @@
 pub mod acp;
 mod api;
 mod body;
+// 手机上没有别的程序和它共用一份配置。
+#[cfg_attr(not(any(feature = "agent", not(any(target_os = "android", phone)))), path = "alone.rs")]
+pub mod common;
 pub mod conf;
 mod door;
 pub mod edit;
@@ -25,7 +28,7 @@ pub mod prompt;
 mod recent;
 pub mod route;
 mod session;
-#[cfg(feature = "agent")]
+#[cfg(any(feature = "agent", not(any(target_os = "android", phone))))]
 pub mod shared;
 pub mod tier;
 pub(crate) mod tools;

@@ -141,7 +141,28 @@ pub const GUARD: &core::ffi::CStr = c"--guard";
 
 /// 交给核心的几样，见 [`Host`](crate::core::conf::Host)。
 #[boot]
+#[inline(never)]
 pub fn host() -> (Conf, Extra) {
+    filled(share)
+}
+
+/// 设了数据目录的，所有的文件都在那里，不看别处的。手机上没有别的程序和它共用。
+#[boot]
+fn share(c: &mut Conf) {
+    if cfg!(not(any(target_os = "android", phone))) && own().is_none() {
+        c.shared = Some((fsx::shared_dirs, Conf::join));
+    }
+}
+
+/// 同上，不看几个程序共用的配置：只用工具、MCP 服务那几项的，那里没有。
+#[cold]
+pub fn alone() -> (Conf, Extra) {
+    filled(|_| {})
+}
+
+#[boot]
+#[inline(never)]
+fn filled(more: fn(&mut Conf)) -> (Conf, Extra) {
     name(apart!("usual", super::own::WORDS));
     let (url, told, mut model) = (var(own!("URL")), var(own!("MODEL")), var(own!("PIN")));
     let pinned = !model.is_empty();
@@ -151,7 +172,7 @@ pub fn host() -> (Conf, Extra) {
         model.push_str(&told);
     }
     let extra = Extra { update: var(own!("CATALOG_UPDATE")), model, pinned, key: if var(KEY).is_empty() { "" } else { KEY } };
-    let c = Conf {
+    let mut c = Conf {
         dir: conf_dir(),
         cache: cache_dir().unwrap_or_default(),
         data: place("data").unwrap_or_default(),
@@ -168,5 +189,6 @@ pub fn host() -> (Conf, Extra) {
         second_ms: fmt::parse_u64(&var(own!("TEST_SECOND_MS"))).unwrap_or(0),
         ..Conf::default()
     };
+    more(&mut c);
     (c, extra)
 }

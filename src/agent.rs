@@ -66,7 +66,7 @@ pub struct Setup {
     config: String,
     file: Option<PathBuf>,
     secrets: Vec<(String, String)>,
-    /// 公用的配置在哪两个目录里：用户的、发行版的；怎样读。读法放在这里，没有写 [`Setup::shared`] 的程序里就没有那段代码。
+    /// 共用的配置在哪两个目录里：用户的、发行版的；怎样读。读法放在这里，没有写 [`Setup::shared`] 的程序里就没有那段代码。
     shared: Option<([Option<PathBuf>; 2], Gather)>,
     system: String,
     guide: String,
@@ -110,7 +110,7 @@ impl Setup {
         self
     }
 
-    /// 也用这台电脑上几个程序公用的配置：`/etc/yujian`，`~/.config/yujian`（写了 `XDG_CONFIG_HOME` 的在那里面），自己写的盖过它们。只收供应商、用哪个
+    /// 也用这台电脑上几个程序共用的配置：`/etc/yujian`，`~/.config/yujian`（写了 `XDG_CONFIG_HOME` 的在那里面），自己写的盖过它们。只收供应商、用哪个
     /// 模型和思考强度；没有收下的见 [`Agent::notes`]。只有写了它，库才看 `HOME` 和 `XDG_CONFIG_HOME`。
     pub fn shared(mut self) -> Setup {
         self.shared = Some((fsx::shared_dirs(), gather));
@@ -288,19 +288,20 @@ fn mistake(bad: &Bad, above: u32) -> String {
 type Blame = Box<dyn Fn(&route::Route) -> Option<usize>>;
 type Gather = fn(&[Option<PathBuf>; 2], &str, &[(String, String)]) -> (String, String, Vec<String>, Blame);
 
-/// 读公用的几份，和程序自己的合起来；没有收下的几处写成字。
+/// 读共用的几份，和程序自己的合起来；没有收下的几处写成字。
 #[cold]
 fn gather([user, etc]: &[Option<PathBuf>; 2], own: &str, secrets: &[(String, String)]) -> (String, String, Vec<String>, Blame) {
     let names: Vec<&str> = secrets.iter().map(|x| &*x.0).collect();
     let files = [user, user, etc].map(Option::as_ref);
-    let path = |i: usize| files[i].map(|dir| dir.join(shared::FILES[i]));
+    let path = |i: usize| files[i].map(|dir| dir.join(shared::file(i)));
     let read = |i| path(i).map_or(Ok(String::new()), |p| fsx::text(&p));
-    let mut all = shared::merge(own, &names, [read(0), read(1), read(2)]);
+    // 密钥叫编号的名字，那一家就用它。
+    let mut all = shared::merge(own, &names, &names, [read(0), read(1), read(2)]);
     let notes = all.notes.iter().map(|n| [&path(n.file).unwrap_or_default().to_string_lossy(), &*told(n)].concat()).collect();
     (std::mem::take(&mut all.config), std::mem::take(&mut all.secrets), notes, Box::new(move |r| all.blame(r)))
 }
 
-/// 公用的配置里没有收下的一处怎么说，接在文件的路径后面。
+/// 共用的配置里没有收下的一处怎么说，接在文件的路径后面。
 #[lean]
 fn told(note: &shared::Note) -> String {
     let bad = &note.bad;
@@ -353,7 +354,7 @@ pub struct Agent {
     kids: Vec<Wait>,
     /// 给了数据目录。
     keeps: bool,
-    /// 公用的配置里没有收下的几处，和它们写成的字，一样多。
+    /// 共用的配置里没有收下的几处，和它们写成的字，一样多。
     blame: Option<Blame>,
     notes: Vec<String>,
     _here: PhantomData<*const ()>,
@@ -412,13 +413,13 @@ impl Agent {
         (&self.core.way(None).model, self.lack(None))
     }
 
-    /// 公用的配置（见 [`Setup::shared`]）里没有收下的几处，一处一句：哪个文件、第几行、哪一项、为什么。不写出值；整行读不懂的、`secrets.toml` 里的，哪一项
+    /// 共用的配置（见 [`Setup::shared`]）里没有收下的几处，一处一句：哪个文件、第几行、哪一项、为什么。不写出值；整行读不懂的、`secrets.toml` 里的，哪一项
     /// 也不写，那可能就是密钥。
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
 
-    /// 会话（没有给的是新的会话）的模型少了什么，发不了请求。是公用的配置里哪一处造成的，说那一处。
+    /// 会话（没有给的是新的会话）的模型少了什么，发不了请求。是共用的配置里哪一处造成的，说那一处。
     fn lack(&self, chat: Option<Session>) -> Option<Error> {
         let lack = self.core.unready(chat);
         let why = self.blame.as_ref().and_then(|f| f(self.core.way(chat))).map(|i| &self.notes[i]);

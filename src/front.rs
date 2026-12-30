@@ -27,7 +27,7 @@ pub mod base {
         pub use crate::base::fmt::{Arg, barred, base64, chip, civil, fill, find, fnv, half_even, keep, local_minute, micro, minute, mono_ms, near, now_ms, num, pack, parse_u64, part, put, secs, span_text, torn, two, u64, unbase64, unix, unpack, unquoted, utc_offset, utf8, uuid_v7, whole};
     }
     pub mod fsx {
-        pub use crate::base::fsx::{create_new, enter, errno, exposed, fstat, link, mkdir_p, named, nameless, names, nothing, open_append, private, program, read_at, read_some, replace, resolve, rewrite, Stamp, stat, strerror, to_open, whole_input};
+        pub use crate::base::fsx::{create_new, enter, errno, exposed, fstat, link, mkdir_p, named, nameless, names, nothing, ODD, open_append, private, program, read_at, read_some, replace, resolve, rewrite, shared_dirs, Stamp, stat, strerror, to_open, whole_input};
         #[cfg(any(test, feature = "testing"))]
         pub use crate::base::fsx::{let_go, lock, test_dir};
     }
@@ -86,8 +86,11 @@ pub mod core {
         pub use crate::core::acp::{class, ELSEWHERE, FILE, FOLDER, NO_LOG, NOT_READ, Picture, Said, StopReason, ToolKind, ToolStatus, Update, WORDS};
         pub use crate::core::acp::{NO_CONTEXT, NO_FOLD, POOR_FOLD, status};
     }
+    pub mod common {
+        pub use crate::core::common::{bare, ENV, lent, MORE, parted};
+    }
     pub mod conf {
-        pub use crate::core::conf::{Conf, DEFAULT, each, list, read, table, tables, TABLE_MARK, who};
+        pub use crate::core::conf::{Conf, DEFAULT, Shelf, each, list, read, table, tables, TABLE_MARK, who};
     }
     pub mod edit {
         pub use crate::core::edit::{get, moved, quote, remove, set, word};

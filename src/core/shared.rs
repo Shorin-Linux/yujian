@@ -1,11 +1,11 @@
-//! 这台电脑上几个程序公用的配置，怎样和一个程序自己的合成一份。只管合：文件由叫它的读好，写错了的怎么说也归它。
+//! 这台电脑上几个程序共用的配置，怎样和一个程序自己的合成一份。只管合：文件由叫它的读好，写错了的怎么说也归它。
 //!
 //! 三层，后面的盖过前面的：发行版的、用户的、程序自己的。合好的是一段 `config.toml`，放在程序自己的前面，照平常的读法读，盖过去的那一步就是「同一项
 //! 写了几遍，后面的算数」。所以这里要做的只有一件：**不该合的不交出去**，叫密钥只发到它那一边写的地址。
 //!
 //! - 上面的一层写了一家的地址，下面几层关于这一家的都不要；程序自己给了密钥的也一样。
-//! - 公用的那几份里写错了的一家停用：地址写成空的，内置的也就用不上了。有不认识的项、同一份里又没有写地址的也算：那一项可能就是拼错了的地址。整行读不懂的，下面的几项可能算到了别家头上；写了地址，却看不出是哪一家的也一样：那一份就一家都不能信。
-//! - 两边的密钥各用各的名字：公用的都带上一个程序没有写过的开头。
+//! - 共用的那几份里写错了的一家停用：地址写成空的，内置的也就用不上了。有不认识的项、同一份里又没有写地址的也算：那一项可能就是拼错了的地址。整行读不懂的，下面的几项可能算到了别家头上；写了地址，却看不出是哪一家的也一样：那一份就一家都不能信。
+//! - 两边的密钥各用各的名字：共用的都带上一个程序没有写过的开头。
 
 use super::conf;
 use super::route::{KNOWN, Route, seg, unpad};
@@ -14,8 +14,11 @@ use crate::base::opt::{Bad, Why};
 use crate::base::split::lean;
 use crate::net::http::parse_url;
 
-/// 公用的几个文件，先后同 [`merge`] 收的；没有的是空的，读不出来的是错误号（0 是读出来了，但不是字）。
-pub const FILES: [&str; 3] = ["secrets.toml", "config.toml", "config.toml"];
+/// 共用的三个文件里第 `i` 个叫什么，先后同 [`merge`] 收的。这里和下面都不写成常量的数组：一段字在里面占一个指针，程序起来时要改写。
+pub fn file(i: usize) -> &'static str {
+    if i == 0 { "secrets.toml" } else { "config.toml" }
+}
+/// 一个文件的原文；没有的是空的，读不出来的是错误号（0 是读出来了，但不是字）。
 pub type Text = Result<String, i32>;
 
 /// [`Why::Say`] 的一种，只有这里用：密钥写成了从环境变量取。
@@ -25,9 +28,9 @@ pub const MORE: u8 = ENV - 1;
 /// 一份里最多列几处。
 const MOST: usize = 100;
 
-/// 公用的几份里没有收下的一处。
+/// 共用的几份里没有收下的一处。
 pub struct Note {
-    /// [`FILES`] 里的第几个。
+    /// 第几个，见 [`file`]。
     pub file: usize,
     /// 可能是密钥的键名不留。
     pub bad: Bad,
@@ -45,6 +48,8 @@ pub struct Shared {
     pub config: String,
     pub secrets: String,
     pub notes: Vec<Note>,
+    /// 共用的密钥另起的名字以什么开头。
+    pub tag: String,
     /// 自己写了地址（程序的还有密钥）的几家，程序自己选了的几项模型（`models.chat`），上面的一层在前。
     shut: Vec<String>,
     /// `secrets.toml` 里读到了同名密钥的几家。
@@ -53,31 +58,31 @@ pub struct Shared {
 
 /// 程序自己写的一家的一项，说明地址或者密钥归它管。请求头里直接写着的密钥照名字和值的样子认。
 #[lean]
-fn owns(key: &str, v: &str) -> bool {
+pub(super) fn owns(key: &str, v: &str) -> bool {
     let mut secret = false;
     if key == "headers" {
         conf::list(v, &mut #[cold] |h| {
             let all = h.to_ascii_lowercase();
             let (name, val) = all.split_once(':').unwrap_or((&all, ""));
             secret |= val.trim().starts_with("sk-")
-                || ["{secret:", "{env:", "bearer ", "basic "].iter().any(#[cold] |w| all.contains(w))
-                || ["auth", "key", "token", "secret", "cookie", "cred", "pass", "sign"].iter().any(#[cold] |w| name.contains(w));
+                || "{secret:\n{env:\nbearer \nbasic ".split('\n').any(#[cold] |w| all.contains(w))
+                || "auth key token secret cookie cred pass sign".split(' ').any(#[cold] |w| name.contains(w));
         });
     }
     secret || moves(key) || matches!(key, "key" | "key.secret" | "key.env")
 }
 
 /// 定下一家的地址。没有写地址、写了 `catalog` 的，用的是那一家的。
-fn moves(key: &str) -> bool {
+pub(super) fn moves(key: &str) -> bool {
     matches!(key, "base_url" | "catalog")
 }
 
 /// `models.` 下面选模型的一项。
-fn picks(key: &str) -> bool {
+pub(super) fn picks(key: &str) -> bool {
     matches!(key, "models.chat" | "models.vision") || tier::takes(key)
 }
 
-/// 公用的一项写成交出去的一行；`tag` 是公用的密钥名字的开头。
+/// 共用的一项写成交出去的一行；`tag` 是共用的密钥名字的开头。
 #[lean]
 fn line(key: &str, v: &str, tag: &str, any: &mut Route) -> Result<String, Why> {
     let mut own = String::new();
@@ -152,10 +157,11 @@ fn stop(id: &str, shut: &[String], out: &mut String) {
     }
 }
 
-/// `own` 是程序自己的配置，`names` 是它自己给的几个密钥的名字。
+/// `own` 是程序自己的配置。`held` 是它自己的几个密钥的名字，共用的密钥另起的名字要避开它们，不然共用的配置写上那个名字就能取到。`mine` 是不看
+/// `own` 就知道用自己的密钥的几家：共用的地址不能收。
 #[lean]
-pub fn merge(own: &str, names: &[&str], files: [Text; 3]) -> Shared {
-    let mut out = Shared { shut: names.iter().map(#[cold] |n| (*n).into()).collect(), ..Shared::default() };
+pub fn merge(own: &str, held: &[&str], mine: &[&str], files: [Text; 3]) -> Shared {
+    let mut out = Shared { shut: mine.iter().map(#[cold] |n| (*n).into()).collect(), ..Shared::default() };
     let mut tag = String::from("shared-");
     // 上面的几层有没有写 `effort`；有没有一份不能信的；它是不是配置，那时下面选的模型也不算数；密钥是不是没有读全。
     let (mut effort, mut lost, mut blur, mut blind) = (false, false, false, false);
@@ -172,7 +178,7 @@ pub fn merge(own: &str, names: &[&str], files: [Text; 3]) -> Shared {
         }
         Ok(())
     });
-    names.iter().for_each(#[cold] |n| while n.contains(&tag) { tag.push('-') });
+    held.iter().for_each(#[cold] |n| while n.contains(&tag) { tag.push('-') });
     // 名字和编号一样的密钥，不用写 `key` 就用上，写了的照写的：所以在最前面。
     let (mut keyed, mut broken) = (String::new(), Vec::new());
     for (file, text) in files.into_iter().enumerate() {
@@ -228,7 +234,7 @@ pub fn merge(own: &str, names: &[&str], files: [Text; 3]) -> Shared {
             let (head, item) = seg(&b.key);
             let (id, field) = seg(item);
             // 写了地址，却看不出是哪一家的：分组的名字拼错了，编号里有点却没有写在引号里，或者写到了密钥那一份里。
-            let astray = ["base_url", "catalog"].iter().any(#[cold] |w| b.key.ends_with(w)) && (file == 0 || head != "providers" || !moves(field) && seg(field).0 != "models");
+            let astray = (b.key.ends_with("base_url") || b.key.ends_with("catalog")) && (file == 0 || head != "providers" || !moves(field) && seg(field).0 != "models");
             let stops = match (&b.why, head) {
                 (why, _) if astray || matches!(why, Why::Line) || odd.binary_search(&b.line).is_ok() => ALL.into(),
                 // 编号没有写，或者和后面的连在了一起。
@@ -297,6 +303,7 @@ pub fn merge(own: &str, names: &[&str], files: [Text; 3]) -> Shared {
         effort |= sets;
     }
     out.config.insert_str(0, &keyed);
+    out.tag = tag;
     out
 }
 

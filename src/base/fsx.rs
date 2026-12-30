@@ -271,20 +271,28 @@ pub fn start(path: &Path, most: u64) -> Vec<u8> {
     buf
 }
 
-/// 几个程序公用的文件放在哪：用户的（不知道家目录在哪的没有），发行版的。写成不是绝对路径的当没有写，不能变成当前目录里的。
-#[cfg(feature = "agent")]
-#[cold]
+/// 几个程序共用的文件放在哪：用户的（不知道家目录在哪的没有），发行版的。写成不是绝对路径的当没有写，不能变成当前目录里的。
+#[boot]
 pub fn shared_dirs() -> [Option<PathBuf>; 2] {
     let whole = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
     let home = whole(std::env::var_os("XDG_CONFIG_HOME")).or_else(|| Some(whole(std::env::var_os("HOME"))?.join(".config")));
     [home.map(|p| p.join("yujian")), Some("/etc/yujian".into())]
 }
 
-#[cfg(feature = "agent")]
 pub const ODD: i32 = libc::EINVAL;
 
+/// 有没有人放过这个文件：链接指着的没有了的、看不到的也算有。
+#[cfg(any(feature = "agent", not(any(target_os = "android", phone))))]
+#[boot]
+pub fn placed(path: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else { return false };
+    // SAFETY: 全零的 stat 是合法的，lstat 只写它。
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    unsafe { libc::lstat(c.as_ptr(), &mut st) == 0 || !matches!(errno(), libc::ENOENT | libc::ENOTDIR) }
+}
+
 /// 一个文件整个的字，没有的是空的；读不出来的交回错误号：不是普通文件的（管道会一直等）是 [`ODD`]，大过 64 KB 的是 `EFBIG`，不是字的是 0。
-#[cfg(feature = "agent")]
+#[cfg(any(feature = "agent", not(any(target_os = "android", phone))))]
 #[lean]
 pub fn text(path: &Path) -> Result<String, i32> {
     const MOST: u64 = 64 << 10;
@@ -631,9 +639,9 @@ pub fn unreachable() -> String {
 }
 
 /// 界面上另有说法的几种错误号，先后同 `tx::OS`。
-const NAMED: [i32; 15] = [
+const NAMED: [i32; 16] = [
     libc::ENOENT, libc::EACCES, libc::EPERM, libc::EISDIR, libc::ENOTDIR, libc::EROFS, libc::ENOSPC, libc::EDQUOT, libc::ENOMEM, libc::ECONNREFUSED,
-    libc::ECONNRESET, libc::EPIPE, libc::ENETUNREACH, libc::EHOSTUNREACH, libc::ETIMEDOUT,
+    libc::ECONNRESET, libc::EPIPE, libc::ENETUNREACH, libc::EHOSTUNREACH, libc::ETIMEDOUT, libc::EFBIG,
 ];
 
 /// `said` 是不是其中一种的说法，是第几种。错误号报出来时已经写成了字；各家 libc 的说法不同，所以问它自己。

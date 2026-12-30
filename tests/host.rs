@@ -362,7 +362,7 @@ alone! {
         assert_eq!(answers(&fake.seen()[1]), [r"cannot read sensor 987654: No such file or directory (os error 2)\n", r"`zone` must be a whole number, from 0\n"]);
     }
 
-    /// 公用的配置：库自己找到用户的那个目录。`XDG_CONFIG_HOME` 在前；没有、空的、不是绝对路径的都当没有写，不读当前目录里的。没有叫它的，什么都不看。
+    /// 共用的配置：库自己找到用户的那个目录。`XDG_CONFIG_HOME` 在前；没有、空的、不是绝对路径的都当没有写，不读当前目录里的。没有叫它的，什么都不看。
     fn the_shared_configuration_is_found_from_the_environment(dir) {
         let fake = serve(|_| says("好"));
         for (at, model) in [("home/.config/yujian", "家"), ("xdg/yujian", "别处"), ("yujian", "当前"), (".config/yujian", "当前")] {
@@ -390,7 +390,7 @@ alone! {
         assert!(fake.seen().is_empty());
     }
 
-    /// `examples/shared.rs`：只有公用的配置就能说话，忽略了什么、为什么用不了都说得出来。
+    /// `examples/shared.rs`：只有共用的配置就能说话，忽略了什么、为什么用不了都说得出来。
     fn the_example_with_the_shared_configuration_answers(dir) {
         let (fake, at) = (serve(|_| says("你好😀")), dir.join(".config/yujian"));
         std::fs::create_dir_all(&at).unwrap();

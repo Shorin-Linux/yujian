@@ -18,6 +18,7 @@ use super::api::Enc;
 use super::door::{self, State};
 use super::log::{self, Cost, Log, Paid};
 use super::opt;
+use super::peers::fits;
 use super::recent;
 use super::tools::{Arg::{N, S}, fill, join};
 
@@ -383,6 +384,26 @@ fn each(root: &Path, f: &mut dyn FnMut(Meta, fsx::Stamp)) {
             f(m, log);
         }
     }
+}
+
+/// 人写的 `to` 说的是 `root` 下面的哪些会话，规矩见 [`fits`]：至多找两个，有第二个就是说得不清楚。日志没有了的（删过、留着别的文件）不算。
+/// 只看目录里的名字，几千个也不一个个读。
+#[lean]
+pub fn named(root: &Path, to: &str) -> [Option<String>; 2] {
+    let mut found = [None, None];
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        if let Ok(id) = e.file_name().into_string()
+            && fits(&id, to)
+            && fmt::is_uuid(&id)
+            && fsx::stat(&e.path().join("log.jsonl")).is_ok()
+        {
+            found = [Some(id), found[0].take()];
+            if found[1].is_some() {
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// `root` 下面最近使用过的会话的编号，也就是人正看着、最后看着的，或者以后又有过动静的那一个（见 [`recent`]）；没有记着的，照每一个最后有过动静的时刻。

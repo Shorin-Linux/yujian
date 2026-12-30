@@ -1,11 +1,11 @@
-//! 几个程序公用的配置（[`Setup::shared`]）：每条规则都看假服务器真的收到了什么。
+//! 几个程序共用的配置（[`Setup::shared`]）：每条规则都看假服务器真的收到了什么。
 use super::*;
 use crate::testkit::{Fake, Reply, serve, sse};
 
 /// 一个进程里同时只能开着一个 [`Agent`]，测试是并行跑的。
 static ONE: Mutex<()> = Mutex::new(());
 
-/// 两个地址：公用的配置写的，另一边写的。发错了的，看得出发到了哪里。
+/// 两个地址：共用的配置写的，另一边写的。发错了的，看得出发到了哪里。
 struct Two {
     a: Fake,
     b: Fake,
@@ -84,7 +84,7 @@ impl Two {
         (notes, self.short(&said))
     }
 
-    /// 说成了：公用的那个地址收到一次，带着 `want`；另一边一个字都没有。
+    /// 说成了：共用的那个地址收到一次，带着 `want`；另一边一个字都没有。
     fn to_a(&self, setup: Setup, want: &str) -> String {
         assert_eq!(self.ask(setup), (vec![], String::new()));
         self.only(&self.a, &self.b, want)
@@ -142,14 +142,14 @@ fn a_shared_key_never_follows_an_address_from_above() {
     t.files(&[RELAY, "headers = [\"X-Etc: {secret:relay}\"]\n"].concat(), "models.chat = \"relay/m\"\nproviders.relay.base_url = \"$B\"", "relay = \"k-user\"\n");
     assert_eq!(t.ask(t.setup("")), (vec![], String::new()));
     assert!(!t.only(&t.b, &t.a, "k-user").contains("X-Etc"));
-    // 照 `catalog` 用上的是那一家的地址：公用的地址和密钥都不要了，这里没有密钥，发的是官方的地址，所以只看找出来的。
+    // 照 `catalog` 用上的是那一家的地址：共用的地址和密钥都不要了，这里没有密钥，发的是官方的地址，所以只看找出来的。
     t.files("", &user, "relay = \"k-user\"\n");
     let agent = t.setup("providers.relay.catalog = \"deepseek\"").open().unwrap();
     let way = agent.core.way(None);
     assert_eq!((way.url.as_str(), way.headers("", (0, 0)).unwrap().contains("k-user")), ("https://api.deepseek.com", false));
 }
 
-/// 程序自己给了密钥的一家，公用的地址不要：几种给法都算。
+/// 程序自己给了密钥的一家，共用的地址不要：几种给法都算。
 #[test]
 fn a_program_key_never_goes_to_a_shared_address() {
     let t = Two::new("own-key");
@@ -171,18 +171,18 @@ fn a_program_key_never_goes_to_a_shared_address() {
         let heads = way.headers("", (0, 0)).unwrap();
         assert_eq!((way.url.as_str(), heads.contains("k-own"), heads.contains("k-user")), ("https://api.deepseek.com", true, false), "{own}");
     }
-    // 别的请求头不算，照样用公用的地址。
+    // 别的请求头不算，照样用共用的地址。
     t.to_a(t.setup("providers.deepseek.headers = ['X-Title: task-1']"), "k-user");
     // 从环境变量取的也是（库不看环境变量，所以没有）。
     for own in ["providers.deepseek.key.env = \"X\"", "providers.deepseek.headers = [\"X-A: {env:X}\"]"] {
         assert_eq!(t.setup(own).open().unwrap().core.way(None).url, "https://api.deepseek.com", "{own}");
     }
-    // 公用的那一家写错了，也和它没有关系。
+    // 共用的那一家写错了，也和它没有关系。
     t.put("user/config.toml", "models.chat = \"deepseek/x\"\nproviders.deepseek.driver = 1");
     let agent = t.setup("").secret("deepseek", "k-own").open().unwrap();
     assert_eq!((agent.core.way(None).url.as_str(), agent.model().1.is_none(), agent.notes().len()), ("https://api.deepseek.com", true, 1));
     drop(agent);
-    // 不是内置的，没有地址就用不了，不会发到公用的那里去。
+    // 不是内置的，没有地址就用不了，不会发到共用的那里去。
     t.files("", &[CHAT, RELAY].concat(), "relay = \"k-user\"\n");
     assert_eq!(t.ask(t.setup("").secret("relay", "k-own")), (vec![], "no base_url in config.toml for provider relay".into()));
     t.silent();
@@ -196,7 +196,7 @@ fn each_side_finds_only_its_own_secrets() {
     let t = Two::new("names");
     let user = [CHAT, RELAY, "key.secret = \"same\"\nheaders = ['X-Same: {secret:same}']\n"].concat();
     t.files("", &user, "same = \"k-user\"\nonly-user = \"k-only\"\n");
-    // 名字正好像公用的那一种的，也分得开。
+    // 名字正好像共用的那一种的，也分得开。
     for name in ["same", "shared-same", "shared--same"] {
         let got = t.to_a(t.setup("").secret(name, "k-own"), "k-user");
         assert!(got.contains("X-Same: k-user\r\n") && !got.contains("k-own"), "{got}");
@@ -209,10 +209,36 @@ fn each_side_finds_only_its_own_secrets() {
     // 程序写的名字只有用户有。
     let own = "models.chat = \"mine/m\"\nproviders.mine.base_url = \"$B\"\nproviders.mine.key.secret = \"only-user\"";
     assert_eq!(t.ask(t.setup(own)).1, "no valid key in secrets.toml or the environment for provider mine");
-    // 公用的写的名字只有程序有；写成转义的也一样。
+    // 共用的写的名字只有程序有；写成转义的也一样。
     for head in ["key.secret = \"mine\"", "headers = [\"X-Mine: {secret:mine}\"]", "headers = [\"X-Mine: \\u007bsecret:mine}\"]"] {
         t.put("user/config.toml", &[CHAT, RELAY, head].concat());
         assert_eq!(t.ask(t.setup("").secret("mine", "k-own")).1, "no valid key in secrets.toml or the environment for provider relay", "{head}");
+    }
+    t.silent();
+}
+
+/// 共用的配置照着程序的密钥起的名字写，也取不到它的：共用的密钥另起的名字避开程序的每一个，那一家归不归程序都一样。
+#[test]
+fn a_shared_name_cannot_reach_a_secret_of_the_program() {
+    let t = Two::new("reach");
+    let no_key = "no valid key in secrets.toml or the environment for provider relay";
+    for name in ["shared-x", "shared--x", "shared-shared-x", "x-shared-", "x"] {
+        for asked in ["x", "shared-x", "-x", "--x", "shared--x", name] {
+            for item in [&*["key.secret = \"", asked, "\""].concat(), &["headers = ['X-T: {secret:", asked, "}']"].concat(), &["headers = [\"X-T: \\u007bsecret:", asked, "}\"]"].concat()] {
+                t.files("", &[CHAT, RELAY, item].concat(), "");
+                assert_eq!(t.ask(t.setup("").secret(name, "k-own")), (vec![], no_key.into()), "{name} {item}");
+                // 共用的那边有这个名字的，用的是它的。
+                t.put("user/secrets.toml", &["\"", asked, "\" = \"k-user\""].concat());
+                assert_eq!(t.ask(t.setup("").secret(name, "k-own")).1, "", "{name} {item}");
+                let got = seen(&t.a);
+                assert!(got.len() == 1 && got[0].contains("k-user") && !got[0].contains("k-own"), "{name} {item}");
+            }
+        }
+        // 只是名字被占了，不是哪一家的密钥：共用的那一家照常，另起的名字还是避开它。
+        let files = || [Ok("relay = \"k-user\"".into()), Ok([RELAY, "headers = ['X-T: {secret:x}']"].concat()), Ok(String::new())];
+        let all = shared::merge("", &[name, "relay"], &[], files());
+        assert!(all.config.contains("base_url") && !all.config.contains(&["secret:", name, "}"].concat()) && !all.secrets.contains(&["\"", name, "\""].concat()), "{}", all.config);
+        assert!(!shared::merge("", &[name], &["relay"], files()).config.contains("base_url"));
     }
     t.silent();
 }
@@ -524,7 +550,7 @@ fn a_file_full_of_mistakes_gives_a_short_list_in_time() {
         let from = std::time::Instant::now();
         conf::each(&text, &mut Vec::new(), &mut |_, _, _| Err(Why::Unknown));
         let once = from.elapsed();
-        assert!(shared::merge("", &[], [Ok(text.clone()), Ok(text.clone()), Ok(text.clone())]).notes.len() <= 303);
+        assert!(shared::merge("", &[], &[], [Ok(text.clone()), Ok(text.clone()), Ok(text.clone())]).notes.len() <= 303);
         assert!(from.elapsed() < once * 60 + Duration::from_secs(2), "{once:?} {:?} {:?}", from.elapsed(), &text[..9]);
     }
 }
@@ -549,7 +575,7 @@ fn a_broken_secret_is_told_without_its_name_or_value() {
     // 写错的是另一个名字，地址那边用着它。
     t.files("", &[CHAT, RELAY, "key.secret = \"spare\""].concat(), "spare = \"sk-0123");
     assert_eq!(t.ask(t.setup("")).1, say(1));
-    let all = shared::merge("", &[], [Ok("spare = \"sk-0123".into()), Ok(String::new()), Ok(String::new())]);
+    let all = shared::merge("", &[], &[], [Ok("spare = \"sk-0123".into()), Ok(String::new()), Ok(String::new())]);
     assert_eq!((all.notes.len(), &*all.notes[0].bad.key), (1, ""));
     // 空的、有汉字的密钥发不出去。
     for v in ["", "密钥"] {
@@ -575,14 +601,14 @@ fn a_broken_choice_of_model_does_not_fall_back() {
     let said = "/user/config.toml: line 2: models.flagship is not quoted correctly";
     assert_eq!(t.ask(t.setup("")), (vec![said.into()], said.into()));
     t.silent();
-    // 程序自己写错了那一档，不说是公用的。
+    // 程序自己写错了那一档，不说是共用的。
     assert_eq!(t.ask(t.setup("models.flagship = \"oops\"")).1, "no model is set; in config.toml, set models.flagship");
     // 强度写错的只记下来。
     t.put("user/config.toml", "effort = \"low");
     assert_eq!(t.ask(t.setup("")), (vec!["/user/config.toml: line 1: effort is not quoted correctly".into()], String::new()));
 }
 
-/// 不认识的、不能公用的，都不收、都说得出来，不写值；公用的配置给不了权限。
+/// 不认识的、不能共用的，都不收、都说得出来，不写值；共用的配置给不了权限。
 #[test]
 fn what_is_ignored_is_listed_and_gives_no_powers() {
     let t = Two::new("ignored");
@@ -698,7 +724,7 @@ fn odd_but_correct_files_are_read() {
     assert_eq!((agent.core.way(None).window, agent.core.way(None).sees(), agent.model().0), (7777, true, "relay/qwen3.8:27b \"甲\"😀"));
 }
 
-/// 程序自己写错的，还是开的时候报，行号不因为前面接了公用的几行变了。
+/// 程序自己写错的，还是开的时候报，行号不因为前面接了共用的几行变了。
 #[test]
 fn a_mistake_of_the_program_keeps_its_line() {
     let t = Two::new("own-line");

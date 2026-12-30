@@ -351,7 +351,9 @@ impl ActiveKeyExchange for Exchange {
     #[optimize(size)]
     fn complete(self: Box<Self>, theirs: &[u8]) -> Result<SharedSecret, Error> {
         let theirs = peer(theirs).ok_or(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))?;
-        Ok(SharedSecret::from(&self.0.diffie_hellman(&theirs).raw_secret_bytes()[..]))
+        let secret = SharedSecret::from(&self.0.diffie_hellman(&theirs).raw_secret_bytes()[..]);
+        super::tls::over(); // 算密钥的一批：接着只剩解开、读懂对面的话
+        Ok(secret)
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -458,11 +460,14 @@ fn p384_sig(sig: &[u8]) -> Option<p384::ecdsa::Signature> {
 impl SignatureVerificationAlgorithm for Sig {
     #[optimize(size)]
     fn verify_signature(&self, key: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), InvalidSignature> {
+        // 握手里算得最多的一段，走的是单独一大批代码：和前后的不叠在一起。
+        super::tls::over();
         let good = match self.1 {
             S256 => self.check(key, &Sha256::digest(msg), sig),
             S384 => self.check(key, &Sha384::digest(msg), sig),
             S512 => self.check(key, &Sha512::digest(msg), sig),
         };
+        super::tls::over();
         good.ok_or(InvalidSignature)
     }
 

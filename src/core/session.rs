@@ -480,6 +480,8 @@ fn unborn(e: std::io::Error) -> &'static str {
 /// 要打开的会话不存在；要接着最近的，一个都没有。
 pub const NO_SUCH: &str = "the session does not exist";
 pub const NO_LAST: &str = "there is no session to continue";
+/// 只写了编号的末尾几位，这样结尾的不止一个。
+const MANY: &str = apart!("cold", "the id matches more than one session; write more of its digits");
 /// 旧版在 2026.11 以前的一种存法：一段一个文件，没有 `log.jsonl`。不当成没有这个会话：照这个编号新开一个，两种日志就混在一起了。
 const SEGMENTS: &str = apart!("cold", "the session is in an old format that is no longer supported");
 /// 旧版的 `fork` 子代理：前面的对话不在它自己的日志里，只记着接到派它的会话的第几行（`fork`），撤回、压缩记的行号也都连着那几行数。
@@ -1631,6 +1633,21 @@ impl Core {
         Ok(sid)
     }
 
+    /// 人在命令行上写的会话编号 `to` 是哪一个：写全了的原样交回，不看硬盘；只写了末尾几位的（`sessions` 那件工具印的就是），找出来。
+    /// 程序交来的编号总是全的，不走这里。
+    #[cold]
+    #[inline(never)]
+    pub fn which(&self, to: &str) -> Result<String, &'static str> {
+        if fmt::is_uuid(to) {
+            return Ok(to.into());
+        }
+        match meta::named(&self.conf.data.join("sessions"), to) {
+            [Some(id), None] => Ok(id),
+            [None, _] => Err(NO_SUCH),
+            _ => Err(MANY),
+        }
+    }
+
     /// 同 [`Core::load_session`]，不是人打开的：做完了可以放开。
     #[cold]
     #[inline(never)]
@@ -2346,6 +2363,11 @@ impl Core {
     /// 最近一次读配置时，配置文件里写错的几处。
     pub fn bad_config(&self) -> &[Bad] {
         &self.conf.bad
+    }
+
+    /// 最近一次读配置时，几个程序共用的几份里没有收下的几处，见 [`Conf::odd`]。
+    pub fn odd_config(&self) -> &[(PathBuf, Bad)] {
+        &self.conf.odd
     }
 
     /// 头读完自己的几项以后，互相牵着的那几处还要往里记。

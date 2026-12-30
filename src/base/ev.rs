@@ -118,6 +118,7 @@ fn notify(fd: RawFd, n: libc::c_int) {
 }
 
 impl Drop for Loop {
+    #[cold] // 退出的时候才走到
     fn drop(&mut self) {
         if self.sig >= 0 {
             // 信号处理函数先不再写这根管道，再关。

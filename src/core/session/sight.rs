@@ -249,8 +249,13 @@ impl Core {
         let token = K_SIGHT | i as u32;
         // 说完了又等过了的，`[DONE]`、用量不会来了。
         let over = ask.reply.finished && !lp.armed(token);
+        let asked = ask.conn.asked();
         let (step, more) = ask.step(&s.log, io, tmp, Ear::Look(said));
         let Ask { conn, sse, reply, .. } = ask;
+        // 发完了，同 [`Core::net`]：编码图片、生成正文用过的不留着。
+        if !asked && conn.asked() {
+            lp.spent();
+        }
         if step == Step::Pending && !reply.done && !over {
             watch(token, conn, lp);
             if reply.finished {

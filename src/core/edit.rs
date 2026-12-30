@@ -21,7 +21,7 @@ fn below<'a>(mut key: &'a str, mut want: &str) -> Option<&'a str> {
 }
 
 /// `key` 就是 `want` 这一项，或者（`under`）在它下面。
-fn same(key: &str, want: &str, under: bool) -> bool {
+pub(super) fn same(key: &str, want: &str, under: bool) -> bool {
     below(key, want).is_some_and(|rest| under || rest.is_empty())
 }
 

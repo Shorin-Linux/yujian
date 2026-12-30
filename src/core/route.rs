@@ -11,7 +11,7 @@ use std::path::Path;
 use super::api::{Api, How};
 use super::conf::{self, Conf, list};
 use super::price::{self, Tier};
-use super::{learned, opt, prompt::word, tier};
+use super::{common, learned, opt, prompt::word, tier};
 use super::tools::join;
 use crate::base::opt::{Kind, Why, index, nth, split, value};
 use crate::base::split::{apart, boot};
@@ -355,7 +355,11 @@ impl Route {
             // 填不出来的一处，请求就发不出去；放在最前面，好认出是为了什么。
             r.headers.insert_str(0, "\0{?}");
         }
-        r.settle(c, effort);
+        r.settle(c, text, effort);
+        if r.url.is_empty() && common::apart(text, r.id()) {
+            // 发不出去了，头用不到：说得出是为了什么，见 [`Route::missing`]。
+            r.headers.insert(0, '!');
+        }
         r
     }
 
@@ -629,7 +633,7 @@ impl Route {
 
     /// 都读完了：换上密钥，定下思考强度。`own` 是人选的，这个模型没有这一档的不算。
     #[boot]
-    fn settle(&mut self, c: &Conf, own: &str) {
+    fn settle(&mut self, c: &Conf, text: &str, own: &str) {
         self.known();
         match self.api() {
             Api::Anthropic => self.messages(),
@@ -643,7 +647,7 @@ impl Route {
             let mut v = String::new();
             if kind == "env" {
                 v = c.var(name);
-            } else if let Some(text) = c.file("secrets.toml") {
+            } else if let Some(text) = common::secrets(c, text, name) {
                 conf::each(&text, &mut Vec::new(), &mut |_, key, s| {
                     if seg(key) == (name, "") {
                         v = s.into();
@@ -730,6 +734,13 @@ impl Route {
         self.levels.as_deref().unwrap_or("")
     }
 
+    /// 内置的一家，用着它自己的地址，却没有写密钥：发得出去，一定会被拒绝。自己起的一家不算，有的就是不用密钥。
+    #[lean]
+    pub(super) fn keyless(&self, c: &Conf) -> bool {
+        let own = |name: &str| spot(&self.headers, name).is_some();
+        !self.id().is_empty() && !own("Authorization") && !own("x-api-key") && Route::open(c, "", &join(&[self.id(), "/"]), "").url == self.url
+    }
+
     /// 同 [`Route::lack`]；地址要等取来模型资料才知道的，不算少。
     #[cold]
     pub fn unready(&self) -> String {
@@ -749,6 +760,8 @@ impl Route {
             ("no model is set; in config.toml, set models.", if self.tier > 0 { &self.reference()[1..] } else { "chat" })
         } else if self.url.is_empty() && self.id().is_empty() {
             ("the model must be <provider id>/<model>", "")
+        } else if self.url.is_empty() && self.headers.starts_with('!') {
+            ("no base_url in config.toml to use with the temporary key for provider ", self.id())
         } else if self.url.is_empty() {
             ("no base_url in config.toml for provider ", self.id())
         } else if let Some(name) = self.headers.strip_prefix('=') {

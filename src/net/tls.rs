@@ -4,8 +4,20 @@ pub fn open(_: &str, _: super::trust::Held) -> Result<Box<dyn super::http::Layer
     Err((String::from("this build has no https support; the url must start with http://"), true))
 }
 
-/// 握完手了，或者一条加密的连接关了：这一层的代码、用过的栈都放掉，再用到时读回来。
+/// 叫 [`open`] 以前先叫它。握手是一次对话里占得最多的时候：少用的那一段先放掉，刚用过它的（压缩、载入会话）不和握手的代码叠在一起。这一层的代码要在
+/// 走进去以前切开：没有切开时缺一页，内核至多带进 64 kB。
 #[cold]
+pub fn ready() {
+    #[cfg(feature = "tls")]
+    {
+        crate::base::split::rest();
+        crate::base::split::cut(open as *const () as usize);
+    }
+}
+
+/// 握完手了、握手时做完了一段，或者一条加密的连接关了：这一层的代码、用过的栈都放掉，再用到时读回来。一段里用到的挨着放，名单是 `tools/tls.txt`。
+/// 不标少用的：握手的每一段都走到它，它自己在少用的那一段里，每放一次又带回来几片。
+#[inline(never)]
 pub fn over() {
     #[cfg(feature = "tls")]
     crate::base::split::shed(open as *const () as usize);
@@ -38,7 +50,6 @@ mod on {
     struct Tls {
         c: ClientConnection,
         begun: bool,
-        left: bool,
         why: (String, bool),
         #[cfg(any(target_os = "macos", test))]
         trust: Held,
@@ -59,12 +70,9 @@ mod on {
     #[inline(never)]
     #[optimize(size)]
     pub fn open(host: &str, trust: Held) -> Result<Box<dyn Layer>, (String, bool)> {
-        // 握手是一次对话里占得最多的时候：少用的那一段先放掉，刚用过它的（压缩、载入会话）不和握手的代码叠在一起。
-        split::rest();
-        split::cut(open as *const () as usize);
         let name = ServerName::try_from(host.to_owned()).map_err(|_| (String::from("the host name in the url is not valid"), true))?;
         let made = config(trust.clone()).and_then(|c| ClientConnection::new(Arc::new(c), name));
-        Ok(Box::new(Tls { c: made.map_err(|e| said(&e))?, begun: false, left: false, why: Default::default(), #[cfg(any(target_os = "macos", test))] trust }))
+        Ok(Box::new(Tls { c: made.map_err(|e| said(&e))?, begun: false, why: Default::default(), #[cfg(any(target_os = "macos", test))] trust }))
     }
 
     /// 给 rustls 读写的套接字。
@@ -106,7 +114,7 @@ mod on {
             let n = self.c.read_tls(&mut Sock(fd))?;
             let shaking = self.c.is_handshaking();
             match self.c.process_new_packets() {
-                Ok(state) => self.left = state.plaintext_bytes_to_read() > 0,
+                Ok(_) => {}
                 Err(e) => {
                     let _ = self.flush(fd); // 告诉对面为什么断
                     // 人看到以后可能去改信任设置：下一次另问。
@@ -124,14 +132,20 @@ mod on {
 
         #[optimize(size)]
         fn try_send(&mut self, fd: sys::Fd, bytes: &[u8]) -> io::Result<usize> {
+            let greeting = !self.begun;
             self.flush(fd)?;
+            if greeting {
+                super::over(); // 招呼发出去了：等对面回话的这一阵，只占下面试收一次用到的几片（量过 24 kB）
+            }
             while self.c.is_handshaking() {
+                split::rest(); // 等着的时候界面画过几笔，少用的那一段又载入过
                 if self.pull(fd)? == 0 {
                     return Err(io::Error::from_raw_os_error(sys::ECONNRESET));
                 }
                 self.flush(fd)?;
                 if !self.c.is_handshaking() {
                     super::over(); // 握手用过的先放掉：接着只用得到加密、解密那一小部分
+                    split::rest(); // 接着生成正文，又是另一批
                 }
             }
             let n = self.c.writer().write(bytes)?;
@@ -145,10 +159,7 @@ mod on {
         fn try_recv(&mut self, fd: sys::Fd, buf: &mut [u8]) -> io::Result<usize> {
             loop {
                 match self.c.reader().read(buf) {
-                    Ok(n) => {
-                        self.left &= n == buf.len();
-                        return Ok(n);
-                    }
+                    Ok(n) => return Ok(n),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     // 没说再见就关了：正文收没收全，由它的长度、分块说了算。
                     Err(_) => return Ok(0),
@@ -174,7 +185,7 @@ mod on {
 
         fn now(&self) -> u8 {
             let shakes = self.c.is_handshaking();
-            SHAKES * shakes as u8 | WAITS * (shakes && !self.c.wants_write()) as u8 | LEFT * self.left as u8 | BEGUN * self.begun as u8
+            SHAKES * shakes as u8 | WAITS * (shakes && !self.c.wants_write()) as u8 | LEFT * !self.c.wants_read() as u8 | BEGUN * self.begun as u8
         }
 
         fn why(&mut self) -> (String, bool) {
@@ -222,6 +233,8 @@ mod on {
     impl ServerCertVerifier for Roots {
         #[optimize(size)]
         fn verify_server_cert(&self, leaf: &CertificateDer<'_>, more: &[CertificateDer<'_>], name: &ServerName<'_>, _: &[u8], now: UnixTime) -> Result<ServerCertVerified, Error> {
+            // 解证书、找根证书用的又是一批。每验一个签名，前后也各放一次（`crypto.rs` 的 `verify_signature`）。
+            super::over();
             let cert = ParsedCertificate::try_from(leaf)?;
             let mut roots = RootCertStore::empty();
             let found = self.0.each(&mut |der| {
@@ -237,6 +250,7 @@ mod on {
             if !found {
                 return Err(Error::General(trust::NONE.into()));
             }
+            split::rest(); // 读证书文件用过的
             verify_server_cert_signed_by_trust_anchor(&cert, &roots, more, now, crypto::SIGS.all)?;
             verify_server_name(&cert, name)?;
             Ok(ServerCertVerified::assertion())

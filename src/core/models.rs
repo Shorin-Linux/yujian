@@ -16,7 +16,7 @@ use super::conf::{Conf, Host};
 use super::route::{self, DRIVERS, NO_KEY, Route, pick, seg};
 use super::tools::join;
 use super::api::{anthropic, chat, responses, Api};
-use super::{conf, opt, price, prompt, tier};
+use super::{common, conf, opt, price, prompt, tier};
 use crate::base::ev::{self, Loop};
 use crate::base::json::{self, Raw, Scan, Tok};
 use crate::base::opt::{index, nth, split};
@@ -714,18 +714,19 @@ pub fn own<'a>(k: &'a str, id: &str) -> Option<(&'a str, &'a str)> {
 #[lean]
 pub fn ids(c: &Conf, text: &str) -> String {
     let mut all = String::new();
-    let mut add = |id: &str| {
-        if !id.is_empty() && index(&all, b'\n', id).is_none() {
+    let mut add = |id: &str, own: bool| {
+        // 列过的不再看：`bare` 每次都要读一遍整份，一家可能写着几百个模型。
+        if !id.is_empty() && index(&all, b'\n', id).is_none() && !(own && common::bare(text, id)) {
             fmt::put(&mut all, &[id, "\n"]);
         }
     };
     conf::each(text, &mut Vec::new(), &mut #[cold] |_, k, _| {
         if let ("providers", k) = seg(k) {
-            add(seg(k).0);
+            add(seg(k).0, true);
         }
         Ok(())
     });
-    add(c.route.id());
+    add(c.route.id(), false);
     all
 }
 
@@ -912,7 +913,7 @@ fn lend(from: &str, whose: &str, mine: &str, away: bool, all: &mut String) -> Re
 #[lean]
 pub fn fetch(id: &str, host: Host, from: String, other: conf::Other) -> Result<(), (String, i32)> {
     let c = conf::read(host, String::new(), None, other);
-    let text = c.file("config.toml").unwrap_or_default();
+    let text = c.whole();
     let mut r = Route::open(&c, &text, &join(&[id, "/"]), "");
     let old = std::fs::read_to_string(c.models(r.id(), ".tsv")).unwrap_or_default();
     let (mut all, mut names, mut failed) = (String::new(), String::new(), Ok(()));

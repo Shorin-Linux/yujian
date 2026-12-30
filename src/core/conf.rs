@@ -47,6 +47,9 @@ pub struct Extra {
 /// 读配置要看的几个文件。
 const FILES: &str = "config.toml\0secrets.toml\0prompt.md\0";
 
+/// 共用的几份在哪两个目录里；怎样接到自己的那一份前面（[`Conf::join`]）。交来的是函数：不用它的程序就不编进去。
+pub type Shelf = (fn() -> [Option<PathBuf>; 2], fn(&Conf, &str, &mut Vec<(PathBuf, Bad)>) -> String);
+
 #[derive(Default)]
 pub struct Conf {
     /// 默认的模型（`models.chat`），写成 `供应商/模型`，或者模型分级的一档（`@flagship`）。
@@ -103,6 +106,10 @@ pub struct Conf {
     /// 几个文件（[`FILES`]）在哪个目录里；没有目录的，用 `texts` 里的：照先后，两个文件的全文之间隔一个 NUL。
     pub dir: Option<PathBuf>,
     pub texts: String,
+    /// 几个程序共用的几份（见 [`super::shared`]）放在哪两个目录里：用户的、发行版的；没有给的不看。改配置总是只改自己的那几份。
+    pub shared: Option<Shelf>,
+    /// 共用的几份里没有收下的几处：是哪个文件的、哪里不对。
+    pub odd: Vec<(PathBuf, Bad)>,
     /// 临时的密钥是给哪个模型的，空的是没有说，见 [`Conf::vouch`]。
     pub told: String,
     /// 配置里写着密钥放在哪个环境变量里，`~`、`PATH`，都从这里取。没有给的，当作一个都没有设。
@@ -474,7 +481,7 @@ pub fn who(text: &str) -> [String; 3] {
 }
 
 #[boot]
-fn parse(text: &str, c: &mut Conf, other: Other) {
+pub(super) fn parse(text: &str, c: &mut Conf, other: Other) {
     let mut bad = core::mem::take(&mut c.bad);
     // 用哪一家读完才知道：这一遍只看几家写得对不对。
     let mut all = Route::default();
@@ -551,13 +558,20 @@ pub fn read(host: Host, given: String, writing: Option<&mut Vec<Saving>>, other:
     opt::reset(&TABLE);
     let text = c.need("config.toml");
     c.no_file = text.is_none() && c.dir.is_some();
-    let text = text.unwrap_or_default();
+    let mut text = text.unwrap_or_default();
+    // 找供应商用的那一份，共用的在前面。起来时读一遍就够，不在下面再读。
+    let whole = match c.shared {
+        Some((_, join)) if c.common() => Some(c.learn(join, &text, other)),
+        _ => None,
+    };
     parse(&text, &mut c, other);
     // 没有设的是空的，不是一种开关，不会收下。
     update.make_ascii_lowercase();
     let _ = opt::set(&TABLE, "models.catalog.update", update.trim());
     // 起它的那一个说不清密钥是给谁的，已经说过了：这里当作没有给，各家用自己的。
     let lost = model == UNSURE;
+    // 模型是共用的配置选的，人没有另外给：起它的那一个写死的（`pinned`）是会话正用着的，不算人给的。
+    let picked = c.no_file && !c.chat.is_empty() && (model.is_empty() || lost || pinned);
     if !model.is_empty() && !lost {
         c.chat = model;
     }
@@ -577,7 +591,15 @@ pub fn read(host: Host, given: String, writing: Option<&mut Vec<Saving>>, other:
             c.vouch("");
         }
     }
+    if let Some(whole) = whole {
+        // 临时的密钥给了哪一家，读完才知道：那一家的共用的地址不能收，要重新合。
+        text = if c.key.is_empty() { whole } else { c.whole() };
+    }
     c.route = Route::open(&c, &text, &c.chat, "").into();
+    // 选是选了，却还说不了话（多半是没有人填过密钥）：同没有配置过。
+    if picked {
+        c.fresh = !c.route.unready().is_empty() || c.route.keyless(&c);
+    }
     if c.route.tier > 0 {
         c.spell();
     }
@@ -603,13 +625,38 @@ impl Conf {
         self.text(name).ok()
     }
 
+    /// 找供应商、选模型看的配置：共用的几份里收得下的在前，自己的 `config.toml` 在后，盖过前面的。密钥也在里面，见 [`super::common`]。
+    ///
+    /// 每次都重新合，不把合好的留着：自己那份刚写了一家的地址的，共用的密钥从这时起就不能发过去。改配置不用它，用 [`Conf::file`]。
+    #[inline(never)]
+    #[boot]
+    pub fn whole(&self) -> String {
+        self.over(self.file("config.toml").unwrap_or_default())
+    }
+
+    /// 同上，自己的那一份换成 `own`：改完以后会是什么样子。
+    #[inline(never)]
+    #[boot]
+    pub fn over(&self, own: String) -> String {
+        match self.shared {
+            Some((_, join)) if self.common() => join(self, &own, &mut Vec::new()),
+            _ => own,
+        }
+    }
+
     /// 读配置要看的几个文件现在的样子，混成一个数：和上次的不一样，就是有人改过、换过。
     #[boot]
     pub fn stamp(&self) -> u64 {
-        (0..3).map(|i| nth(FILES, '\0', i)).fold(0, |sum: u64, name| {
-            let one = self.dir.as_ref().and_then(|d| fsx::stat(&d.join(name)).ok()).map_or(0, |s| s.mix());
-            (sum ^ one).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)
-        })
+        let mut sum = 0u64;
+        let mut add = |path: Option<PathBuf>| {
+            let one = path.and_then(|p| fsx::stat(&p).ok()).map_or(0, |s| s.mix());
+            sum = (sum ^ one).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        };
+        for i in 0..3 {
+            add(self.dir.as_ref().map(|d| d.join(nth(FILES, '\0', i))));
+            add(self.shelf(i));
+        }
+        sum
     }
 
     /// 同上。`config.toml` 里正在写的几处当成已经写好：人按下去就是改了，不等硬盘，也不能因为正好又读了一遍就退回旧的。
@@ -693,7 +740,7 @@ impl Conf {
     /// `=` 前面还有字的，人选的是前面那一档，这个模型没有它，才用后面的。
     #[lean]
     pub fn open(&self, model: &str, effort: &str) -> Rc<Route> {
-        let r = Route::open(self, &self.file("config.toml").unwrap_or_default(), model, effort);
+        let r = Route::open(self, &self.whole(), model, effort);
         settled();
         r.into()
     }
@@ -759,7 +806,7 @@ impl Conf {
         }
         let told = if self.told.is_empty() { was } else { &self.told };
         // 起来时多半在头两样上就停了：后面的读一次文件，还要载入少用的代码。
-        if !(told.is_empty() || told == self.chat || self.chat.is_empty() || tier::same(told, &self.chat, &self.file("config.toml").unwrap_or_default())) {
+        if !(told.is_empty() || told == self.chat || self.chat.is_empty() || tier::same(told, &self.chat, &self.whole())) {
             self.agree(UNSURE.into());
         }
     }

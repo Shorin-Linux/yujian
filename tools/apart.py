@@ -172,7 +172,16 @@ def tls_only():
     # 照模块挨着放：一条连接握完手，接着只用得到加密、解密那几个模块，占的片就少。
     plain = subprocess.run(["c++filt"], input="\n".join(n.split(".", 2)[2] for n in names), capture_output=True, text=True, check=True).stdout.split("\n")
     path = lambda x: (x[0].startswith(".rodata"), re.sub(r"^\W*(dyn |mut )?", "", x[1]))
-    return [n for n, _ in sorted(zip(names, plain), key=path)]
+    names = [n for n, _ in sorted(zip(names, plain), key=path)]
+    # 一起走到的挨着放，名单在 tls.txt；只有这一段用的表跟着头一个用它的函数。名单里没有的照上面的排在后面。
+    wild = lambda name: re.sub(r"B[0-9A-Za-z]*_", "B*_", re.sub(r"Cs[0-9A-Za-z]+_", "Cs*_", re.sub(r"^\.text\.(unlikely\.)?", "", name)))
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tls.txt"), encoding="utf-8") as f:
+        rank = {l: k for k, l in enumerate(f.read().split("\n"))}
+    tables = collections.defaultdict(list)
+    for i in tls & has.keys():
+        tables[parts[i][2]] += sorted({parts[k][2] for k in has[i] & tls & loose})
+    listed = sorted((n for n in names if wild(n) in rank), key=lambda n: rank[wild(n)])
+    return [*dict.fromkeys([*(x for n in listed for x in [n, *tables[n]]), *names])]
 
 
 # 少用的一段从一页的开头起，见 cold.ld。别的 CPU 照 16 kB 的页：龙芯都是，aarch64 有一部分是。

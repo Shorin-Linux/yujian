@@ -134,7 +134,7 @@ pub fn bin() -> &'static str {
 
 #[cold]
 fn me() -> Option<Me> {
-    Me::new(env::session(), &mut env::host)
+    Me::new(env::session(), &mut env::alone)
 }
 
 /// 会话起的命令，配置里又写着 `[mcp.…]`、或者编辑器给了服务的：换成旁边的 `testhost-mcp` 去办，写法见它的 `cli.rs`；成了不回来。没有装它的、换不成的，照没有配置过办。

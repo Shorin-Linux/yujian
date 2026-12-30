@@ -74,7 +74,7 @@ pub fn turn(r: &mut Route, c: &Conf, text: &str) -> bool {
 /// 填了但用不上的看 [`Route::unready`]。
 #[lean]
 pub fn filled(c: &Conf, f: &mut dyn FnMut(&str, &str)) {
-    let text = c.file("config.toml").filter(|_| c.url.is_empty()).unwrap_or_default();
+    let text = if c.url.is_empty() { c.whole() } else { String::new() };
     for n in 1..=COUNT {
         let m = model(&text, n);
         if !m.is_empty() {

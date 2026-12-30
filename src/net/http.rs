@@ -76,7 +76,7 @@ pub trait Layer {
 
 /// 发送途中其实在等对面说话。
 pub const WAITS: u8 = 1;
-/// 收下的还没有都交出来：套接字不会为它们叫醒循环。
+/// 收下的还没有都交出来，或者对面说过再见了：套接字不会为它们叫醒循环。
 pub const LEFT: u8 = 2;
 /// 已经开始和对面说了：不能换到另一条连接上接着说。
 pub const BEGUN: u8 = 4;
@@ -243,7 +243,12 @@ impl Conn {
     #[optimize(size)]
     pub fn open(url: &Url, threads: u32, trust: Trust) -> Result<Box<Conn>, (String, bool)> {
         let trust = trust.ask(url.tls);
-        let mut layer = if url.tls { Some(tls::open(url.host, trust.clone())?) } else { None };
+        let mut layer = None;
+        if url.tls {
+            tls::ready();
+            layer = Some(tls::open(url.host, trust.clone())?);
+            tls::over(); // 招呼写好了，连上了才发：拼请求、等连上的时候都不占着
+        }
         let (mut host, mut port, mut via) = (url.host, url.port, None);
         let proxy = proxy::find(url)?;
         if let Some(p) = &proxy {
@@ -479,6 +484,10 @@ impl Conn {
                         // 发完了：发送缓冲不留着。
                         self.out = Vec::new();
                         self.st = State::Head;
+                        // 先回一趟循环：生成正文用过的少用的代码在那里放掉，不和解开回应的叠在一起；回应也多半还没有来。中间那一层已经解开了的，循环看不见，接着读。
+                        if self.now() & LEFT == 0 {
+                            return Step::Pending;
+                        }
                         continue;
                     }
                     if self.st == State::Connecting {

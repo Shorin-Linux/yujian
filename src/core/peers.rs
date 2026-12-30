@@ -476,7 +476,7 @@ const UNFILED_MS: u32 = if cfg!(any(test, feature = "testing")) { 300 } else { 5
 
 /// 写着的 `to` 指的是不是会话 `id`：整个编号，或者它末尾的至少 [`SHORT`] 位。
 #[cold]
-fn fits(id: &str, to: &str) -> bool {
+pub(super) fn fits(id: &str, to: &str) -> bool {
     id == to && !to.is_empty() || to.len() >= SHORT && id.ends_with(to) && to.bytes().all(#[cold] |b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

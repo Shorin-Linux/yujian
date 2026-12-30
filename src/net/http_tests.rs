@@ -132,6 +132,62 @@ fn the_body_is_not_made_until_the_other_side_is_agreed_with() {
     assert!(got[..n].ends_with("\r\n\r\n结尾是中文".as_bytes()), "{}", String::from_utf8_lossy(&got[..n]));
 }
 
+/// 中间的一层：已经解开、还没有交出去的字，和有没有人来读过。
+struct Early(&'static [u8], bool);
+
+impl Layer for Early {
+    fn send(&mut self, fd: sys::Fd, bytes: &[u8]) -> isize {
+        sys::send(fd, bytes)
+    }
+
+    fn recv(&mut self, fd: sys::Fd, buf: &mut [u8]) -> isize {
+        assert!(!self.0.is_empty() || self.1, "请求刚发完，没有回过事件循环就来读了");
+        if self.0.is_empty() {
+            return sys::recv(fd, buf);
+        }
+        buf[..self.0.len()].copy_from_slice(self.0);
+        core::mem::take(&mut self.0).len() as isize
+    }
+
+    fn now(&self) -> u8 {
+        LEFT * !self.0.is_empty() as u8
+    }
+
+    fn why(&mut self) -> (String, bool) {
+        Default::default()
+    }
+}
+
+/// 请求发完了先回一趟事件循环，生成正文用过的代码在那里放掉，再读回应，对面答得再早也一样。中间那一层已经解开了的循环看不见，当场就读。
+#[test]
+fn the_answer_is_read_only_after_going_back_to_the_loop() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let answer = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n😀\r\n".as_bytes();
+    for early in [&b""[..], answer] {
+        let mut c = open_on(&[&l.local_addr().unwrap().to_string()]);
+        c.layer = Some(Box::new(Early(early, !early.is_empty())));
+        let (mut src, mut got) = (Src { data: "结尾是中文".into(), at: 0, step: 99 }, Vec::new());
+        c.request("/", "", src.data.len() as u64, 99);
+        assert!(c.drive(&mut [0; 99], &mut src, &mut |_| ()) == Step::Pending);
+        assert_eq!(sys::ready(c.fd(), true, 10_000), 1);
+        let mut other = l.accept().unwrap().0;
+        if early.is_empty() {
+            std::io::Write::write_all(&mut other, answer).unwrap();
+            assert_eq!(sys::ready(c.fd(), false, 10_000), 1);
+        }
+        let step = c.drive(&mut [0; 99], &mut src, &mut |part| got.extend_from_slice(part));
+        assert!(src.at == src.data.len());
+        if early.is_empty() {
+            assert!(step == Step::Pending && c.asked() && c.interest() == ev::READ);
+            c.layer = Some(Box::new(Early(b"", true)));
+            assert!(c.drive(&mut [0; 99], &mut src, &mut |part| got.extend_from_slice(part)) == Step::Done);
+        } else {
+            assert!(step == Step::Done);
+        }
+        assert_eq!(got, "😀\r\n".as_bytes());
+    }
+}
+
 /// 同 [`run`]，照先后试这几个地址。
 fn run_on(addrs: &[&str], body: &str, step: usize) -> (Step, Vec<String>, String, u16) {
     finish(open_on(addrs), body, step, 2048)

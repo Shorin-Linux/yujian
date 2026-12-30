@@ -1,4 +1,4 @@
-//! 公用的配置随机核对：照本意生成三层，合出来的每一家发到哪里、带哪几个密钥，和另外算的一份比；再故意写坏一处，看密钥有没有发错。种子是固定的，
+//! 共用的配置随机核对：照本意生成三层，合出来的每一家发到哪里、带哪几个密钥，和另外算的一份比；再故意写坏一处，看密钥有没有发错。种子是固定的，
 //! 要多跑设 `YUJIAN_ROUNDS`、`YUJIAN_SEED`。
 use super::*;
 use crate::core::route::Route;
@@ -112,7 +112,7 @@ fn layer(d: &mut Dice, side: &str, faults: bool) -> (Vec<String>, Layer) {
 /// 照 [`Setup::open`] 拼起来读，不开循环；另外交回清单。
 fn open(own: &str, given: &[(String, String)], files: [String; 3]) -> (Conf, Vec<String>) {
     let names: Vec<&str> = given.iter().map(|x| &*x.0).collect();
-    let mut all = shared::merge(own, &names, files.map(|f| if f.contains('\0') { Err(0) } else { Ok(f) }));
+    let mut all = shared::merge(own, &names, &names, files.map(|f| if f.contains('\0') { Err(0) } else { Ok(f) }));
     for (name, value) in given {
         let name = edit::word(name).unwrap();
         all.config += &format!("providers.{name}.key.secret = {name}\n");
@@ -250,7 +250,7 @@ fn random_layers_send_every_key_where_it_belongs() {
             let got = goes(&c, id);
             let wrote = [&p[i], &u[i], &e[i]];
             let want = should(i, wrote, &given, &have);
-            // 程序写了的、有密钥的一家，公用的几份坏成什么样都和它没有关系。
+            // 程序写了的、有密钥的一家，共用的几份坏成什么样都和它没有关系。
             let mine = given.contains(&id) || p[i].moves() || p[i].key.len() + p[i].head.len() > 0;
             let want = match kind {
                 _ if mine => want,

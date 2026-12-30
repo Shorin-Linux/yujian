@@ -1399,3 +1399,25 @@ fn the_time_a_turn_began_is_found_from_the_end() {
     assert_eq!(spoke(&[user(7, "一句"), tool(1_500_000)].concat()), 0);
     assert_eq!(crate::core::meta::spoke(&path.join("没有")), 0);
 }
+
+/// 人写的编号：末尾 8 位起就认，完整的也认；两个都是这样结尾的说得出有两个。日志没有了的、名字不是编号的不算。
+#[test]
+fn a_session_is_found_by_the_end_of_its_id() {
+    let root = test_dir("meta-named").join("sessions");
+    let [a, b, c, gone] = ["0198c9a0-0000-7000-8000-00aabbccddee", "0198c9a0-0000-7000-8000-0011bbccddee", "0198c9a0-0000-7000-8000-001122334455", "0198c9a0-0000-7000-8000-001166778899"];
+    for id in [a, b, c, gone, "拷出来的-001122334455"] {
+        std::fs::create_dir_all(root.join(id)).unwrap();
+        if id != gone {
+            std::fs::write(root.join(id).join("log.jsonl"), "").unwrap();
+        }
+    }
+    let find = |to: &str| {
+        let [one, two] = crate::core::meta::named(&root, to);
+        (one.filter(|_| two.is_none()), two.is_some())
+    };
+    for (to, want) in [("22334455", Some(c)), ("001122334455", Some(c)), (c, Some(c)), ("00aabbccddee", Some(a)), ("2334455", None), ("66778899", None), ("99999999", None), ("0198c9a0", None), ("", None), ("..", None), ("../../sessions", None)] {
+        assert_eq!(find(to), (want.map(str::to_owned), false), "{to}");
+    }
+    assert_eq!(find("bbccddee"), (None, true));
+    assert_eq!(crate::core::meta::named(&root.join("没有"), "22334455"), [None, None]);
+}
