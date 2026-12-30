@@ -386,16 +386,21 @@ fn each(root: &Path, f: &mut dyn FnMut(Meta, fsx::Stamp)) {
     }
 }
 
-/// 人写的 `to` 说的是 `root` 下面的哪些会话，规矩见 [`fits`]：至多找两个，有第二个就是说得不清楚。日志没有了的（删过、留着别的文件）不算。
+/// 旧版分段存的日志，头一段的文件名。
+pub const FIRST: &str = "000000000001.jsonl";
+
+/// 人写的 `to` 说的是 `root` 下面的哪些会话，规矩见 [`fits`]：至多找两个，有第二个就是说得不清楚。日志没有了的（删过、留着别的文件）不算；
+/// 是旧版分段存的、没有权限读的也交回：为什么打不开，由打开它的说，和写全了编号的一样。
 /// 只看目录里的名字，几千个也不一个个读。
 #[lean]
 pub fn named(root: &Path, to: &str) -> [Option<String>; 2] {
+    let there = #[cold] |dir: &Path, file| !fsx::stat(&dir.join(file)).is_err_and(#[cold] |e| e.kind() == std::io::ErrorKind::NotFound);
     let mut found = [None, None];
     for e in fs::read_dir(root).into_iter().flatten().flatten() {
         if let Ok(id) = e.file_name().into_string()
             && fits(&id, to)
             && fmt::is_uuid(&id)
-            && fsx::stat(&e.path().join("log.jsonl")).is_ok()
+            && (there(&e.path(), "log.jsonl") || there(&e.path(), FIRST))
         {
             found = [Some(id), found[0].take()];
             if found[1].is_some() {

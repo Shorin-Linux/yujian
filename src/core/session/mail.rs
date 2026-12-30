@@ -6,6 +6,7 @@
 
 use crate::base::split::lean;
 use std::io::ErrorKind;
+use std::sync::Arc;
 
 use super::kids::Halt;
 use super::presets::worn;
@@ -17,7 +18,7 @@ use crate::core::acp::Update;
 use crate::core::door::{Door, Letter};
 use crate::core::jobs::number;
 use crate::core::log::{self, Log, More};
-use crate::core::opt;
+use crate::core::{opt, prompt};
 use crate::core::tools::{Arg::{N, S}, fill, join};
 
 /// 会话的套接字上有人来连，或者连着的一条说话了。
@@ -38,13 +39,27 @@ pub(super) struct Caller {
     got: rpc::Lines,
     /// 等着打开这个会话，见 [`Core::give`]。
     pub(super) want: bool,
+    /// 等读到哪一封信的那个回合结束，见 [`Core::answered`]。
+    mail: Option<Mail>,
+}
+
+struct Mail {
+    /// 信的文件名。
+    name: String,
+    /// 读到了的，写在日志的第几行，那时的重建次数（见 [`Log::rev`]）。
+    row: Option<(usize, u32)>,
 }
 
 #[cfg(test)]
 impl Caller {
     /// 测试用：进程 `pid` 连着会话 `session` 的一条。
     pub fn by(line: sys::Pipe, pid: u32, session: u32) -> Caller {
-        Caller { line, pid: pid as i32, session, got: rpc::Lines::new(LINE), want: false }
+        Caller { line, pid: pid as i32, session, got: rpc::Lines::new(LINE), want: false, mail: None }
+    }
+
+    /// 测试用：等着的是哪一封，读到了没有。
+    pub fn held(&self) -> Option<(&str, bool)> {
+        self.mail.as_ref().map(|m| (&*m.name, m.row.is_some()))
     }
 }
 
@@ -185,9 +200,9 @@ impl Core {
     pub(super) fn knocked(&mut self, i: usize, lp: &mut Loop) {
         let most = opt::CONNECTIONS.get() as usize;
         let (mut knocked, mut out, mut k) = (self.sessions[i].door.as_ref().is_some_and(#[cold] |d| d.again()), false, 0);
-        while self.sessions[i].ear > 0 && self.callers.len() < most {
+        while self.sessions[i].ear > 0 && self.callers.len() - self.staying() < most {
             match sys::accept(self.sessions[i].ear) {
-                Ok((line, pid)) => self.callers.push(Caller { line, pid, session: i as u32, got: rpc::Lines::new(LINE), want: false }),
+                Ok((line, pid)) => self.callers.push(Caller { line, pid, session: i as u32, got: rpc::Lines::new(LINE), want: false, mail: None }),
                 Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) => {}
                 Err(e) => {
                     out = e.kind() != ErrorKind::WouldBlock;
@@ -196,7 +211,7 @@ impl Core {
             }
         }
         while k < self.callers.len() {
-            // 断开了的，最后一条挪到它的位子上。
+            // 断开了的，后面的往前补。答的时候别的也可能一起拿走了，这一遍漏看的不要紧：里面还有没读的，事件循环马上再叫；多看一遍的什么都读不到。
             k += (self.callers[k].session as usize != i || self.heard(k, lp, &mut knocked)) as usize;
         }
         if knocked {
@@ -207,13 +222,55 @@ impl Core {
             lp.timer(1000, K_DOOR | i as u32);
         }
         // 满了的先不接，排在系统里；空出了位子，哪个会话的都接着接。
-        let full = self.callers.len() >= most;
+        let full = self.callers.len() - self.staying() >= most;
         for (j, s) in self.sessions.iter().enumerate() {
             if s.ear > 0 {
                 lp.set(s.ear, K_DOOR | j as u32, if full || out && j == i { 0 } else { ev::READ });
             }
         }
         self.give(i, lp);
+    }
+
+    /// 连着的里面有几条在等一封信。它们一等就是一个回合，另外算：和别的一起算，等的人一多，会话自己的命令就连不上来。
+    #[cold]
+    fn staying(&self) -> usize {
+        self.callers.iter().filter(#[cold] |c| c.mail.is_some()).count()
+    }
+
+    /// 等着信的，会话 `i` 有消息的告诉它们：读到信的回合刚结束，说 `end` 那一行和说了话的最后一条回答在日志文件的哪里、多长，由那一头自己去读，再长也
+    /// 不在这里排着；信排着却不会自己开回合了的（`/stop`）、日志没有写成的、停下了以后再接着做的，断开就是，那一头看信还在不在就知道。写盘线程写完那几行才说。
+    ///
+    /// 回合一结束就叫它，这时 `end` 是最后一行，下一回合还没有开：谁也等不到下一回合的回答。
+    #[lean]
+    pub(super) fn answered(&mut self, i: usize, lp: &mut Loop) {
+        let (s, mut k) = (&self.sessions[i], 0);
+        let e = s.log.entries();
+        while let Some(c) = self.callers.get(k) {
+            let row = match &c.mail {
+                Some(m) if c.session as usize == i => match m.row {
+                    Some(at) if matches!(s.st, St::Idle) => Some(at),
+                    None if s.notes.iter().any(#[cold] |n| n.quiet && matches!(&n.words, Words::Letter(l) if l.name == m.name)) => None,
+                    _ => {
+                        k += 1;
+                        continue;
+                    }
+                },
+                _ => {
+                    k += 1;
+                    continue;
+                }
+            };
+            let line = self.callers.swap_remove(k).line;
+            lp.del(sys::raw(&line));
+            let end = e.len().wrapping_sub(1);
+            let row = row.filter(#[cold] |&(row, rev)| s.log.kept(rev) as usize > row && row < end && e[end].kind == log::END && e[end].n != prompt::RESTARTED);
+            let said = row.map(#[cold] |(row, _)| {
+                let at = #[cold] |i: usize| [N(e[i].off - s.log.out().before()), N(s.log.line_len(i) as u64)];
+                let ([a, b], [c, d]) = (at(end), log::spoken(&e[row..]).map_or([N(0), N(0)], #[cold] |i| at(row + i)));
+                fill("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"end\":[%,%],\"assistant\":[%,%]}}\n", &[a, b, c, d])
+            });
+            landed(Some(s.log.out()), false, line, said.unwrap_or_default());
+        }
     }
 
     /// 读连着的第 `k` 条现有的，说完了一句就答。交回它还连着没有；一句都没有说就断开的，记进 `knocked`。
@@ -223,7 +280,8 @@ impl Core {
         let (fd, i) = (sys::raw(&c.line), c.session);
         let (open, mut out) = (c.got.fill(fd), Vec::new());
         let line = c.got.line();
-        *knocked |= !open && line.is_none();
+        // 等信的说过话了，断开是不等了。
+        *knocked |= !open && line.is_none() && c.mail.is_none();
         let stay = match line {
             Some(line) => self.reply(k, line, &mut out, lp),
             None => open,
@@ -234,7 +292,8 @@ impl Core {
             lp.set(fd, K_DOOR | i, ev::READ);
         } else {
             lp.del(fd);
-            self.callers.swap_remove(k);
+            // 照描述符找：答的时候可能停下了一个会话，等着它的几条已经拿走，`k` 不是原来那一条了。
+            self.callers.retain(#[cold] |c| sys::raw(&c.line) != fd);
         }
         stay
     }
@@ -248,6 +307,18 @@ impl Core {
             Ok(call) if &*call.method == "_yujian/handover" && !self.stays(i) => {
                 self.callers[k].want = true;
                 true
+            }
+            Ok(call) if &*call.method == "_yujian/wait" => {
+                let most = opt::CONNECTIONS.get() as usize;
+                let room = self.staying() < most;
+                if room {
+                    let mut name = String::new();
+                    call.params.child("letter").map(#[cold] |v| v.unescape_into(&mut name));
+                    self.callers[k].mail = Some(Mail { name, row: None });
+                }
+                rpc::reply(call.id, out);
+                out.extend_from_slice(if room { "{}}\n".into() } else { fill("{\"full\":%}}\n", &[N(most as u64)]) }.as_bytes());
+                room
             }
             // 交给了帮手的由它来答，这里的一份马上关掉。
             Ok(call) if &*call.method == "_yujian/aide" && self.inside(i, pid) => {
@@ -402,9 +473,26 @@ impl Core {
         if wrote {
             s.hops = l.hops;
         }
+        // 没有写成的也算读到了，在哪一行都对不上：回合一停就断开，那一头看到信还在。
+        let at = if wrote { (s.log.len() - 1, s.log.rev()) } else { (usize::MAX, 0) };
+        for m in self.callers.iter_mut().filter_map(#[cold] |c| c.mail.as_mut().filter(#[cold] |m| c.session as usize == i && m.name == l.name)) {
+            m.row = Some(at);
+        }
         l.tail = tail;
         s.look(false, Some((*l, wrote)));
     }
+}
+
+/// 写盘线程写完排着的，放开日志 `out`，再从连接 `line` 上说 `said`，断开；日志没有写成的不说，除非 `anyway`。
+#[lean]
+pub(super) fn landed(out: Option<Arc<disk::Out>>, anyway: bool, line: sys::Pipe, said: String) {
+    disk::task(Box::new(#[cold] move || {
+        let good = anyway || out.as_ref().is_none_or(#[cold] |o| !o.lost());
+        drop(out);
+        if good {
+            sys::send(sys::raw(&line), said.as_bytes());
+        }
+    }));
 }
 
 /// 分叉以前有几行，见 [`Log::own`]：那一头只看它自己的日志，行号要从那里数起。不是分出来的不说。

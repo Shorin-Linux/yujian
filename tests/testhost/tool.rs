@@ -1,13 +1,13 @@
 //! 命令式工具：`testhost tool <名字> --参数 值`。AI 在 `shell` 里写 `"$TESTHOST_BIN" tool …`，别的程序直接写 `testhost tool …`。属于 head 层：认命令行、
 //! 印结果；自带的几件由 [`Me`] 做，别的在 [`dir`] 里找。说明、报错给模型看，写法照旧版，不随界面的语言变。
 
-use crate::base::split::lean;
+use crate::base::split::{self, lean};
 use super::env;
-use super::line::{leave, stdin};
+use super::line::{leave, stdin, whole};
 use crate::base::fmt::{self, Arg::S, fill};
 use crate::base::opt::{index, split};
 use crate::base::sys;
-use crate::core::peers::Me;
+use crate::core::peers::{Me, Wait};
 use crate::core::written;
 use std::ffi::CString;
 use std::path::PathBuf;
@@ -62,6 +62,12 @@ Parameters:
       Default 20.
   --offset <integer>
 ";
+
+/// `send_message` 另外认的一个参数，只给会话外面的程序：会话里的 AI 用不了，说明里也没有。
+const WAIT: &str = "  --wait
+      Wait for the turn that reads the message to end, and print the last text of the answer. All other output goes to standard error.
+";
+const NO_WAIT: &str = "--wait works only outside a session. To get an answer here, ask for it in the message; the other session replies with %";
 
 /// `%` 都换成这个程序怎么叫，见 [`bin`]。
 const USAGE: &str = "Usage: % <command> [--<parameter> <value> ...] [--] [<value> ...]
@@ -207,7 +213,11 @@ fn go(args: &[String]) -> Result<String, Exit> {
     let mut list = String::new();
     for tool in TOOLS.split('\0').filter(#[cold] |t| me.has(name(t))) {
         if name(tool) == want {
-            let whole = if want == "agent" { me.tiers(tool) } else { tool.into() };
+            let whole = match want {
+                "agent" => me.tiers(tool),
+                "send_message" if me.outside() => [tool, WAIT].concat(),
+                _ => tool.into(),
+            };
             return command(&me, &whole, &args[1..], help);
         }
         let mut lines = tool.lines();
@@ -316,6 +326,9 @@ fn command(me: &Me, tool: &str, rest: &[String], tell: bool) -> Result<String, E
         return usage::usage(me).ok_or_else(lost);
     }
     let why = &#[cold] |why: String| (2, fill(concat!(own!(), " tool: %. Run % % --help\n"), &[S(&why), S(bin()), S(name(tool))]));
+    if name(tool) == "send_message" && !me.outside() && rest.iter().take_while(#[cold] |a| *a != "--").any(#[cold] |a| a == "--wait") {
+        return Err(why(fill(NO_WAIT, &[S(name(tool))])));
+    }
     let vals = values(tool, rest).map_err(why)?;
     let n = #[cold] |i: usize, usual| vals[i].as_deref().and_then(#[cold] |n| fmt::parse_u64(n.trim())).unwrap_or(usual);
     match (name(tool), &vals[..]) {
@@ -335,9 +348,38 @@ fn command(me: &Me, tool: &str, rest: &[String], tell: bool) -> Result<String, E
             None => Err(why(fill("--id is required for % --action stop", &[S("jobs")]))),
         },
         ("jobs", _) => Ok(me.jobs()),
-        (_, [Some(to), Some(text)]) => me.send(to, text).map_err(#[cold] |said| (1, said)),
+        (_, [Some(to), Some(text), Some(_)]) => wait(me, to, text),
+        (_, [Some(to), Some(text), ..]) => me.send(to, text, None).map_err(#[cold] |said| (1, said)),
         _ => Ok(String::new()),
     }
+}
+
+/// 等到的回答写到哪里：标准输出。测试程序的标准输出里有它自己的话，写到标准错误。
+const ANSWER: sys::Fd = if cfg!(test) { sys::STDERR } else { sys::STDOUT };
+
+/// 发给 `to` 的，等到回答：标准输出里只有它，别的都写到标准错误，脚本直接拿得到；没有写出去的不算拿到，退出码照 `ask`。`Ctrl+C` 照平常结束，对方看到连接断了就放掉。
+#[lean]
+fn wait(me: &Me, to: &str, text: &str) -> Result<String, Exit> {
+    split::thin();
+    match me.send(to, text, Some(Wait { tell: aloud, ask: concat!(own!(), " ask --resume") })) {
+        Ok(said) => match sys::write_all(ANSWER, whole(said).as_bytes()) {
+            0 => Ok(String::new()),
+            sys::EPIPE => Err((141, String::new())),
+            _ => {
+                aloud("The answer could not be written to standard output.\n");
+                Err((1, String::new()))
+            }
+        },
+        Err(why) => {
+            aloud(&why);
+            Err((1, String::new()))
+        }
+    }
+}
+
+#[cold]
+fn aloud(said: &str) {
+    sys::write_all(sys::STDERR, said.as_bytes());
 }
 
 /// 命令行上写的参数，照说明里的先后；没有写的是 `None`。写得不对的交回为什么。

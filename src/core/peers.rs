@@ -1,8 +1,8 @@
 //! 命令那一头的 `sessions`、`send_message`：列出别的会话、给它们发消息。属于 core 层，由宿主的 `tool` 子命令叫（见 `head/tool.rs`），不认识
 //! [`super::Core`]：它跑在另一个进程里，要问自己的会话的从套接字问（见 [`super::door`]）。
 
-use crate::base::split::lean;
-use std::path::PathBuf;
+use crate::base::split::{self, lean};
+use std::path::{Path, PathBuf};
 
 use super::api::Enc;
 pub use super::door::reach;
@@ -36,10 +36,20 @@ pub fn outside(v: &str, out: &mut Option<u32>) -> Result<(), Why> {
     Ok(())
 }
 
-/// 发给别的会话以后说的一句；`busy` 是它正忙着，这一封排在它那里。
+/// 发给别的会话以后说的一句：`on` 是它开着，`busy` 是它正忙着，这一封排在它那里。没有开着的那一句，正在打开、正在关掉的也说得通。
 #[cold]
-fn sent(busy: bool) -> &'static str {
-    if busy { "Message sent to %. % is busy and reads it with its next request.\n" } else { "Message sent to %.\n" }
+fn sent(on: bool, busy: bool) -> &'static str {
+    if !on {
+        "Message saved for %. % is not open and reads it once it is open.\n"
+    } else if busy { "Message sent to %. % is busy and reads it with its next request.\n" } else { "Message sent to %.\n" }
+}
+
+/// 发完要等回答，见 [`Me::send`]。
+pub struct Wait<'a> {
+    /// 送到了，在等以前告诉人一声。
+    pub tell: fn(&str),
+    /// 对方没有开着的，可以改用哪条命令，后面接它的编号。
+    pub ask: &'a str,
 }
 
 /// 编号至少写这么多位才算数，平常也只写这么多位。
@@ -81,6 +91,12 @@ impl Me {
         let c = conf::read(host, String::new(), None, &mut #[cold] |_, _, _| Ok(()));
         let (chars, unread) = (opt::MESSAGE_CHARS.get() as u64, opt::MESSAGE_UNREAD.get() as u64);
         Some(Me { root: c.data.join("sessions"), id: String::new(), off: !(c.outside.unwrap_or(OUTSIDE) | WEB), chars, unread, cwd: std::env::current_dir().unwrap_or_default(), preset: String::new() })
+    }
+
+    /// 不是会话起的。
+    #[cold]
+    pub fn outside(&self) -> bool {
+        self.id.is_empty()
     }
 
     /// 能不能用 `name` 这一件。
@@ -131,9 +147,9 @@ impl Me {
         out
     }
 
-    /// `send_message`：把 `text` 发给会话 `to`。交回说给模型的一句，没有发成的是 `Err`。
+    /// `send_message`：把 `text` 发给会话 `to`。交回说给模型的一句，没有发成的是 `Err`。`wait` 是等到读到它的那个回合结束，交回最后说的话。
     #[lean]
-    pub fn send(&self, to: &str, text: &str) -> Result<String, String> {
+    pub fn send(&self, to: &str, text: &str, wait: Option<Wait>) -> Result<String, String> {
         let chars = text.chars().count() as u64;
         if chars > self.chars {
             return Err(fill("The message has % characters, over the limit of %.\n", &[N(chars), N(self.chars)]));
@@ -178,8 +194,53 @@ impl Me {
             letter += &close[text.ends_with('\n') as usize..];
         }
         let busy = door::state(&dir) == State::Busy;
-        door::post(&dir, &letter).map_err(#[cold] |_| lost())?;
-        if hops > 0 { Ok(fill(sent(busy), &[S(to), S(to)])) } else { Err(said("Too many messages to % just now.\n")) }
+        if let Some(wait) = wait {
+            // 要等很久：列出来的几百个会话不留着。
+            drop(all);
+            return stay(to, &dir, letter, busy, wait);
+        }
+        let (_, on) = door::post(&dir, &letter).map_err(#[cold] |_| lost())?;
+        if hops > 0 { Ok(fill(sent(on, busy), &[S(to), S(to)])) } else { Err(said("Too many messages to % just now.\n")) }
+    }
+}
+
+const GONE: &str = "% has been deleted.\n";
+
+/// 把 `letter` 发给会话 `to`（目录是 `dir`），等到读到它的那个回合结束。先说好要等再投：没有人在听、不答应的都不投，不然人照着再问一次就重复了。
+#[lean]
+fn stay(to: &str, dir: &Path, letter: String, busy: bool, wait: Wait) -> Result<String, String> {
+    let name = door::name();
+    let no = #[cold] |form| Err(fill(form, &[S(to), S(to)]));
+    let line = match door::wait(dir, &name) {
+        Some(Ok(line)) => line,
+        Some(Err(0)) => return no("% is open in an older version of this program that cannot report the answer. The message was not sent.\n"),
+        Some(Err(1)) => return no("1 program is already waiting for an answer from the program that has % open, the most it allows (tool.connections). The message was not sent.\n"),
+        Some(Err(most)) => return Err(fill("% programs are already waiting for answers from the program that has % open, the most it allows (tool.connections). The message was not sent.\n", &[N(most), S(to)])),
+        None => return Err(fill("% is not open. The message was not sent. To continue the session from here: % %\n", &[S(to), S(wait.ask), S(to)])),
+    };
+    let Ok((path, _)) = door::put(dir, &name, &letter) else { return no("The message could not be delivered.\n") };
+    drop(letter);
+    (wait.tell)(&fill(sent(true, busy), &[S(to), S(to)]));
+    // 可能要等几个小时：用过的程序文件不占着。
+    split::doze();
+    let rows = door::told(dir, line);
+    let gone = fsx::stat(&dir.join("log.jsonl")).is_err();
+    let Some([end, said]) = rows else {
+        return no(if gone { GONE } else { "% has finished the turn, but the answer cannot be read: the session log has changed.\n" });
+    };
+    let get = #[cold] |row: &str, key| {
+        let mut out = String::new();
+        json::get(row, &[key]).map(#[cold] |v| v.unescape_into(&mut out));
+        out
+    };
+    match &*get(&end, "reason") {
+        "completed" if said.is_empty() => no("% has finished the turn without a text answer.\n"),
+        "completed" => Ok(get(&said, "text")),
+        "error" => Err(fill("% stopped on an error: %\n", &[S(to), S(&get(&end, "error"))])),
+        "" if gone => no(GONE),
+        "" if fsx::stat(&path).is_ok() => no("% did not read the message: it was stopped, closed, opened in another window, or could not write its log. The message is kept and will be read later; do not send it again.\n"),
+        "" => no("% did not finish the turn that read the message: it was closed, opened in another window, or could not write its log.\n"),
+        _ => no("% was interrupted before it finished the turn that read the message.\n"),
     }
 }
 
@@ -241,9 +302,9 @@ impl Me {
             letter += text;
         }
         let busy = up && door::state(&dir) == State::Busy;
-        let Ok(path) = door::post(&dir, &letter) else { return unsent("The message could not be delivered.\n") };
+        let Ok((path, _)) = door::post(&dir, &letter) else { return unsent("The message could not be delivered.\n") };
         if up {
-            return Ok(said(sent(busy)));
+            return Ok(said(sent(true, busy)));
         }
         // 信放好了才说：这一步以前被杀了的，开着的照样读得到、照样报告，没有开着的等下次打开。刚好在这时被别的窗口打开了的，信拿回来。
         let woke = self.ask("_yujian/sent", "to", to).unwrap_or_default();

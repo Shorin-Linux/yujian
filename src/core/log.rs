@@ -215,6 +215,12 @@ pub struct Entry {
 
 const _: () = assert!(core::mem::size_of::<Entry>() == 16);
 
+/// 这几行里说了话的最后一条回答：子代理报上去的、等着一个回合的程序拿到的都是它。
+#[inline]
+pub fn spoken(e: &[Entry]) -> Option<usize> {
+    e.iter().rposition(|e| e.kind == ASSISTANT && e.flags & INKED != 0)
+}
+
 impl Entry {
     /// 是合好的最早几轮、没有写成回答的请求，见 [`EARLY`]。
     pub fn early(&self) -> bool {

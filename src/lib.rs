@@ -59,6 +59,10 @@ mod head {
         pub fn stdin(_: usize, buf: &mut [u8]) -> usize {
             sys::read(sys::STDIN, buf).max(0) as usize
         }
+
+        pub fn whole(said: String) -> String {
+            said + "\n"
+        }
     }
     #[allow(dead_code)]
     #[path = "../tests/testhost/cost.rs"]

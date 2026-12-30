@@ -623,7 +623,7 @@ impl Core {
         let kid = &mut self.kids[k];
         let s = &self.sessions[kid.at as usize];
         let e = s.log.entries().get(kid.told as usize..).unwrap_or_default();
-        let line = e.iter().rposition(|e| e.kind == log::ASSISTANT && e.flags & log::INKED != 0).map(|i| kid.told + i as u32);
+        let line = log::spoken(e).map(|i| kid.told + i as u32);
         let end = e.iter().rposition(|e| e.kind == log::END).filter(|&i| e[i].n > 1).map(|i| kid.told + i as u32);
         let person = e.iter().any(|e| e.kind == log::USER && e.flags & (log::WOKE | log::CUT | log::PEER) == 0);
         let mut tail = fill(

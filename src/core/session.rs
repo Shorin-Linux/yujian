@@ -1665,7 +1665,7 @@ impl Core {
         // 还开着别的会话的不等：等的时候它们全停着。界面里换过来的也不问，人可能正打着字：由界面去请，见 [`Core::beg`]。
         let first = self.sessions.is_empty();
         let mut log = door::open(&dir, first, if first || self.held[0] == u32::MAX { opt::LEAVING_MS.get() } else { 0 })
-            .map_err(#[cold] |e| if fsx::stat(&dir.join("000000000001.jsonl")).is_ok() && e.kind() == std::io::ErrorKind::NotFound { SEGMENTS } else { why(e) })?;
+            .map_err(#[cold] |e| if fsx::stat(&dir.join(meta::FIRST)).is_ok() && e.kind() == std::io::ErrorKind::NotFound { SEGMENTS } else { why(e) })?;
         // 拿到锁才读：正要退出的程序最后还会重写它一遍，工作目录、标题可能都换了。
         let (m, _) = meta::read(&dir, true).ok_or(NO_SUCH)?;
         if m.rest.contains(",\"fork\":") {
@@ -2714,6 +2714,7 @@ impl Core {
         for n in &mut sess.notes {
             any |= !core::mem::replace(&mut n.quiet, true);
         }
+        self.answered(s.0 as usize, lp);
         self.forget(s.0 as usize, lp);
         any
     }
@@ -4408,6 +4409,11 @@ impl Core {
         if s.now || reason != "completed" {
             s.leave(reason);
         }
+        // 赶在下面几样前面：换预设会在 `end` 后面再记几行，先压缩的又忙起来了；下一回合要到 [`Core::end_turn`] 里才开。
+        if !self.callers.is_empty() {
+            self.answered(i, lp);
+        }
+        let s = &self.sessions[i];
         if s.due != 0 || s.shelf[0].len() + s.shelf[1].len() > 0 {
             self.settle(i, lp);
         }

@@ -18,7 +18,7 @@ use super::api::Enc;
 use super::jobs;
 use super::log::Log;
 use super::opt;
-use super::tools::{Arg::S, fill};
+use super::tools::{Arg::{N, S}, fill};
 use crate::base::disk::{self, Out};
 use crate::base::opt::split;
 use crate::base::{fmt, fsx, json, sys};
@@ -29,7 +29,8 @@ pub const INBOX: &str = "inbox";
 pub struct Letter {
     /// 原文比 [`Letter::head`] 长的才有，一直开着：别处把它删了也读得完。
     file: Option<File>,
-    name: String,
+    /// 收件目录里的文件名。
+    pub name: String,
     /// 原文从第几个字节起。
     at: u64,
     /// 原文的开头，还没有交给模型的时候给人看一行。
@@ -91,22 +92,85 @@ pub fn unread(dir: &Path) -> usize {
     letters(&dir.join(INBOX)).unwrap_or_default().len()
 }
 
-/// 把一封信放进会话 `dir` 的收件目录，敲一下它的门。交回它是哪个文件。
+/// 现在写的一封信叫什么。
 #[lean]
-pub fn post(dir: &Path, letter: &str) -> Result<PathBuf, Error> {
+pub fn name() -> String {
+    fill("%-%.json", &[N(fmt::now_us()), N(std::process::id() as u64)])
+}
+
+/// 把一封信放进会话 `dir` 的收件目录，敲一下它的门。交回它是哪个文件，和有没有人应门：没有的，下次打开时才读。
+#[lean]
+pub fn post(dir: &Path, letter: &str) -> Result<(PathBuf, bool), Error> {
+    put(dir, &name(), letter)
+}
+
+/// 同 [`post`]，这一封叫 `name`。
+#[lean]
+pub fn put(dir: &Path, name: &str, letter: &str) -> Result<(PathBuf, bool), Error> {
     let inbox = dir.join(INBOX);
     // 会话刚被删掉的，它的目录不跟着建回来。
     fsx::mkdir(&inbox)?;
-    let mut name = String::from(".");
-    fmt::num(fmt::now_us(), &mut name);
-    name.push('-');
-    fmt::num(std::process::id() as u64, &mut name);
-    name.push_str(".json");
-    let path = inbox.join(&name[1..]);
-    fsx::write_atomic(&path, &inbox.join(&name), letter.as_bytes())?;
-    // 没有开着的下次打开时读；排满了的，它接下一条的时候就看见这一封。
-    let _ = sys::dial(dir, false);
-    Ok(path)
+    let path = inbox.join(name);
+    fsx::write_atomic(&path, &inbox.join([".", name].concat()), letter.as_bytes())?;
+    // 排满了的也算有人应：它接下一条的时候就看见这一封。
+    Ok((path, !unheard(dir)))
+}
+
+/// 告诉开着会话 `dir` 的程序，要等读到信 `name` 的那个回合结束，见 [`super::session`] 的 `mail`。要在投信以前说：没有配密钥的，一读到就结束了。
+/// 交回等着的连接（见 [`told`]）；没有答应的，`Err` 里是同时最多等几个，0 是旧版的程序，不会答；没有人在听的是 `None`。
+#[lean]
+pub fn wait(dir: &Path, name: &str) -> Option<Result<sys::Pipe, u64>> {
+    let Ok(line) = sys::dial(dir, true) else { return None };
+    sys::send(sys::raw(&line), fill("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"_yujian/wait\",\"params\":{\"letter\":\"%\"}}\n", &[S(name)]).as_bytes());
+    let said = next(&line)?;
+    let row = json::get(&said, &["result"]);
+    let full = row.and_then(#[cold] |r| r.child("full")?.as_u64());
+    Some(if row.is_some() && full.is_none() { Ok(line) } else { Err(full.unwrap_or(0)) })
+}
+
+/// 连接 `line` 上来的下一句，一次就读得全；断开了的是 `None`。
+#[lean]
+fn next(line: &sys::Pipe) -> Option<String> {
+    let mut buf = [0; 256];
+    loop {
+        match sys::recv(sys::raw(line), &mut buf) {
+            n if n > 0 => return String::from_utf8(buf[..n as usize].into()).ok(),
+            n if n < 0 && fsx::errno() == sys::EINTR => {}
+            _ => return None,
+        }
+    }
+}
+
+/// 等到 `line` 那一头说回合结束了，照它说的位置从日志里读回来：`end` 那一行和说了话的最后一条回答（没有的是空的）。什么都没有说就断开的，是关掉了，或者
+/// 没有要说的，两行都是空的；日志在那以后被改过、位置对不上的是 `None`。
+#[lean]
+pub fn told(dir: &Path, line: sys::Pipe) -> Option<[String; 2]> {
+    let mut rows = [const { String::new() }; 2];
+    let Some(said) = next(&line) else { return Some(rows) };
+    let Ok(file) = File::open(&dir.join("log.jsonl")) else { return None };
+    for i in 0..2 {
+        let k = if i == 0 { "end" } else { "assistant" };
+        let at = json::get(&said, &["result", k])?;
+        let (off, len) = (at.child("0")?.as_u64()?, at.child("1")?.as_u64()? as usize);
+        if len == 0 {
+            continue;
+        }
+        // 前后各多读一个字节：都得是换行。
+        let mut buf = vec![0; len + 2];
+        let mut n = 0;
+        while n < buf.len() {
+            match fsx::read_some(&file, &mut buf[n..], off.checked_sub(1)? + n as u64, true, false) {
+                Ok(got) if got > 0 => n += got,
+                _ => return None,
+            }
+        }
+        let text = match String::from_utf8(buf) {
+            Ok(text) => text,
+            _ => return None,
+        };
+        rows[i] = text.strip_prefix('\n')?.strip_suffix('\n').filter(#[cold] |l| l.starts_with(&*fill("{\"k\":\"@\"", &[S(k)])) && !l.contains('\n') && json::root(l).is_some())?.into();
+    }
+    Some(rows)
 }
 
 /// 会话此刻怎么样。

@@ -10,7 +10,7 @@ use crate::core::door::{self, State};
 pub use crate::testkit::TOOL;
 
 /// 说「跑：…」就跑后面那段命令、别的都只答一句的假模型。
-fn runner() -> Fake {
+pub fn runner() -> Fake {
     serve(|req, _| {
         let (role, said) = last_message(&body_of(req));
         // 压缩过的，历史里有以前的话。
@@ -48,7 +48,7 @@ impl Rig {
     }
 
     /// 编号平常写的那几位。
-    fn short(&self, s: SessionId) -> String {
+    pub fn short(&self, s: SessionId) -> String {
         self.core.id(s)[28..].to_owned()
     }
 
@@ -69,7 +69,7 @@ impl Rig {
     }
 
     /// 收件目录里的文件，照名字排。
-    fn inbox(&self, s: SessionId) -> Vec<String> {
+    pub fn inbox(&self, s: SessionId) -> Vec<String> {
         let mut all: Vec<_> = std::fs::read_dir(self.home(s).join(door::INBOX)).into_iter().flatten().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         all.sort();
         all
@@ -294,7 +294,7 @@ fn a_message_opens_a_turn_in_the_other_session() {
     r.restart();
     disk::wait();
     assert!(!r.dir.join("data/sessions").join(&id).join("sock").exists(), "关了的收走了套接字");
-    assert_eq!(r.outside(&format!("tool send_message {to} 你不在的时候; tool sessions | grep -c closed")), format!("Message sent to {to}.\n2\n"));
+    assert_eq!(r.outside(&format!("tool send_message {to} 你不在的时候; tool sessions | grep -c closed")), format!("Message saved for {to}. {to} is not open and reads it once it is open.\n2\n"));
     r.seen.clear();
     r.lp = Loop::new();
     assert!(r.lp.signals(&[sys::SIGCHLD]));

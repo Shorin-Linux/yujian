@@ -1400,6 +1400,20 @@ fn the_time_a_turn_began_is_found_from_the_end() {
     assert_eq!(crate::core::meta::spoke(&path.join("没有")), 0);
 }
 
+/// 旧版分段存的、没有权限读的，只写末尾几位也找得到：打不开的原因和写全了的一样，不说成会话不存在。
+#[test]
+fn a_session_that_cannot_be_opened_is_still_found_by_the_end_of_its_id() {
+    let root = test_dir("meta-named-shut").join("sessions");
+    let [old, shut] = ["0198c9a0-0000-7000-8000-00aabbccddee", "0198c9a0-0000-7000-8000-001122334455"];
+    std::fs::create_dir_all(root.join(old)).unwrap();
+    std::fs::write(root.join(old).join("000000000001.jsonl"), "").unwrap();
+    // 自己指着自己的链接：谁来读都读不了，root 也一样。
+    assert!(std::process::Command::new("ln").arg("-s").arg(root.join(shut)).arg(root.join(shut)).status().unwrap().success());
+    for (to, id) in [("bbccddee", old), ("22334455", shut)] {
+        assert_eq!(crate::core::meta::named(&root, to), [Some(id.to_owned()), None], "{to}");
+    }
+}
+
 /// 人写的编号：末尾 8 位起就认，完整的也认；两个都是这样结尾的说得出有两个。日志没有了的、名字不是编号的不算。
 #[test]
 fn a_session_is_found_by_the_end_of_its_id() {

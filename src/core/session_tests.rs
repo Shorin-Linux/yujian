@@ -34,6 +34,8 @@ mod kids;
 mod loops;
 #[path = "mail_tests.rs"]
 mod mail;
+#[path = "wait_tests.rs"]
+mod wait;
 #[path = "known_tests.rs"]
 mod known;
 #[path = "memo_tests.rs"]

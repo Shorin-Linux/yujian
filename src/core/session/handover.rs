@@ -6,7 +6,7 @@
 //! 人正看着的不让，见 [`Core::hold`]；从来没有说过看着哪个的（只问一句的、ACP）没有在后台的，一个都不让。
 
 use crate::base::split::lean;
-use super::mail::K_DOOR;
+use super::mail::{K_DOOR, landed};
 use super::{Core, SessionId, St, hush};
 use std::io::Error;
 use std::sync::Arc;
@@ -47,10 +47,7 @@ impl Core {
         let (held, [jobs, kids]) = self.close(i, lp);
         let Ok(held) = held else { return };
         let said = fill("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"jobs\":%,\"agents\":%}}\n", &[N(jobs), N(kids)]);
-        disk::task(Box::new(#[cold] move || {
-            drop(held);
-            sys::send(sys::raw(&line), said.as_bytes());
-        }));
+        landed(held, true, line, said);
     }
 
     /// 会话 `i` 照退出时那样停下、关上，连同它派的。交回它的日志，和停掉了几个后台命令、几个子代理。

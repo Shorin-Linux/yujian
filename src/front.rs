@@ -114,7 +114,7 @@ pub mod core {
         pub use crate::core::opt::MAX_RUNNING;
     }
     pub mod peers {
-        pub use crate::core::peers::{FORK, FORK_END, Me, reach, VENUE, task};
+        pub use crate::core::peers::{FORK, FORK_END, Me, Wait, reach, VENUE, task};
     }
     pub mod preset {
         pub use crate::core::preset::{BARE, denied, dropped, find, FULL, KEYS, name, names, off, OLD_MEMORY, skill, TOOL};
