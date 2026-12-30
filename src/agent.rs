@@ -66,6 +66,7 @@ pub struct Setup {
     file: Option<PathBuf>,
     secrets: Vec<(String, String)>,
     system: String,
+    guide: String,
     shell: bool,
     view: bool,
     wakeup: bool,
@@ -109,6 +110,13 @@ impl Setup {
     /// 系统提示。
     pub fn system(mut self, text: &str) -> Setup {
         self.system = text.into();
+        self
+    }
+
+    /// 工具使用教学：有哪些工具、什么时候用、怎样用。不写进系统提示，写在会话头一句话的前面，只说一次，压缩以后再说一次。换了写法的，以前的会话在下一句话的前面补上
+    /// 新的。
+    pub fn guide(mut self, text: &str) -> Setup {
+        self.guide = text.trim().into();
         self
     }
 
@@ -175,7 +183,11 @@ impl Setup {
         if texts.matches('\0').count() != 2 {
             return wrong(&["the configuration has a NUL character in it"]);
         }
-        let words = called(&self.name)?;
+        if self.guide.contains('\0') || self.guide.contains(prompt::OWN_CLOSE.trim()) {
+            return wrong(&["the guide cannot have a NUL character or ", prompt::OWN_CLOSE.trim(), " in it"]);
+        }
+        let [open, close] = if self.guide.is_empty() { [""; 2] } else { [prompt::OWN_OPEN, prompt::OWN_CLOSE] };
+        let words = [&called(&self.name)?, open, &self.guide, close, "\0"].concat();
         let kit = Kit::new(self.tools).map_err(Error)?;
         if let Some(dir) = &self.data {
             fsx::mkdir_p(dir).and_then(|()| fsx::writable(dir)).or_else(|e| wrong(&["cannot write in ", &dir.to_string_lossy(), ": ", &e.to_string()]))?;

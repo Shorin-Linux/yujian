@@ -100,6 +100,14 @@ fn later(s: u32) -> Vec<String> {
 /// 到点交给模型的那一句，在请求里的写法。
 const DUE: &str = r#"<scheduled-task id=\"t1\">\n看看 CI😀\n</scheduled-task>\n"#;
 
+/// 宿主自己的一段工具使用教学：有几行，里面有一行和自带的那一段、有一行和环境信息的开头一样。
+const GUIDE: &str = "Before doing a job by hand: `\"$APP_PATH\" tool list`, then `\"$APP_PATH\" tool <name> --help`.\n\n<env cwd=\"/假的\"/>\nC:\\路径，最后一行😀";
+
+/// 在请求里的写法。
+fn escaped(text: &str) -> String {
+    text.replace('\\', r"\\").replace('"', "\\\"").replace('\n', r"\n")
+}
+
 /// 描述符 `fd` 在 `ms` 毫秒里可不可读。
 fn ready(fd: i32, ms: i32) -> bool {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -505,10 +513,168 @@ alone! {
             let sent = fake.seen().pop().unwrap();
             assert!(sent.contains(told) && sent.contains(agent), "{sent}");
             assert_eq!([sent.contains("\"tools\""), sent.contains("\"name\":\"view\""), sent.contains("答得短一点")], [view; 3], "{sent}");
-            assert!(!sent.contains("BIN") && !sent.contains("tool list"), "{sent}");
+            assert!(!["BIN", "tool list", "tool-guide"].iter().any(|no| sent.contains(no)), "{sent}");
         }
         for bad in ["名字", "a\"b", " a", "a\n", "3D"] {
             assert_eq!(Agent::new().name(bad).open().err().unwrap().to_string(), "the name can have only ASCII letters, digits, spaces and -_., and cannot start with a digit");
+        }
+    }
+
+    /// 宿主自己的教学写在头一句话的前面，自带的那一段后面，记忆、技能前面；系统提示里没有它，以后的每一句都不再说。运行不了命令的也有。
+    fn the_guide_of_the_host_comes_before_the_first_message(dir) {
+        let (fake, place) = (serve(|_| says("好")), dir.join("技能"));
+        std::fs::create_dir_all(place.join("pdf")).unwrap();
+        std::fs::write(place.join("pdf/SKILL.md"), "---\ndescription: 读 PDF😀\n---\n").unwrap();
+        let of = || fake.setup().guide(&format!("\n{GUIDE}\n\n"));
+        const WAIT: &str = r"No sleep, no polling.\n";
+        for (setup, before, after, system) in [
+            (of(), "/>\\n", "在吗\"}", None),
+            (of().system("答得短一点"), "/>\\n", "在吗\"}", Some("答得短一点")),
+            (of().shell().view(), WAIT, "在吗\"}", None),
+            (of().shell().data(dir.join("data")).memory(".notes").skills(&place), WAIT, "<memory folder=", None),
+            (of().shell().skills(&place), WAIT, "Skills you can use", None),
+        ] {
+            let mut agent = setup.open().unwrap();
+            let chat = agent.session(dir).unwrap();
+            for text in ["在吗", "再问😀"] {
+                assert_eq!(ask(&mut agent, chat, text), "好");
+                let sent = fake.seen().pop().unwrap();
+                assert!(sent.contains(&[before, &escaped(&format!("<tool-guide>\n{GUIDE}\n</tool-guide>\n")), after].concat()), "{sent}");
+                assert_eq!(sent.matches(&escaped(GUIDE)).count(), 1, "{sent}");
+                let head = system.map_or(String::new(), |text| format!(r#"{{"role":"system","content":"{text}"}},"#));
+                assert!(sent.contains(&format!(r#""messages":[{head}{{"role":"user","content":"The local machine runs "#)) && sent.matches(r#""role":"system""#).count() == system.is_some() as usize, "{sent}");
+            }
+        }
+        for bad in ["a\0b", "a</tool-guide>b"] {
+            assert_eq!(Agent::new().guide(bad).open().err().unwrap().to_string(), "the guide cannot have a NUL character or </tool-guide> in it");
+        }
+    }
+
+    /// 再打开的会话：讲过的不再讲，换了写法的、又换回来的，在下一句前面补上现在的，只补一次；不写了的、空白的，不再讲。
+    fn a_session_opened_again_gets_only_a_guide_that_changed(dir) {
+        let fake = serve(|_| says("好"));
+        let later = GUIDE.replace("最后", "换了的");
+        let mut id = String::new();
+        for (k, (guide, olds, news)) in [(GUIDE, 1, 0), (GUIDE, 1, 0), (&*later, 1, 1), (&*later, 1, 1), ("", 1, 1), (" \n", 1, 1), (&*later, 1, 1), (GUIDE, 2, 1), (GUIDE, 2, 1)].into_iter().enumerate() {
+            let mut agent = fake.setup().shell().data(dir.join("data")).guide(guide).open().unwrap();
+            let chat = if id.is_empty() { agent.session(dir) } else { agent.resume(&id) }.unwrap();
+            for text in [format!("第 {k} 次"), format!("第 {k} 次的第二句😀")] {
+                assert_eq!(ask(&mut agent, chat, &text), "好");
+                let sent = fake.seen().pop().unwrap();
+                assert_eq!([GUIDE, &later].map(|g| sent.matches(&escaped(g)).count()), [olds, news], "{k} {sent}");
+                assert_eq!((sent.matches("No sleep, no polling.").count(), sent.contains("tool list`, then `\\\"$YUJIAN_BIN")), (1, false), "{k} {sent}");
+            }
+            if k == 2 {
+                assert!(fake.seen().pop().unwrap().contains(&format!("{}第 2 次\"", escaped(&format!("{later}\n</tool-guide>\n")))));
+            }
+            id = agent.id(chat).into();
+        }
+    }
+
+    /// 只删掉、只留下几行的也算换了写法；以前的那一份里有自带的几句的开头、说到的几样，不算自带的讲过了。
+    fn any_change_of_the_guide_is_told(dir) {
+        let fake = serve(|_| says("好"));
+        let mixed = "Before doing a job by hand: `x tool list`, or ask a subagent, or start a background command.\n第二行\n第三行😀";
+        for (k, now) in ["第二行", "第二行\n第三行😀", mixed.split_once("\n第三行").unwrap().0, "新的教学😀"].into_iter().enumerate() {
+            let of = |guide| fake.setup().data(dir.join("data")).guide(guide);
+            let mut agent = of(mixed).open().unwrap();
+            let chat = agent.session(dir).unwrap();
+            ask(&mut agent, chat, "头一句");
+            let id = agent.id(chat).to_owned();
+            drop(agent);
+            let mut agent = of(now).shell().open().unwrap();
+            let chat = agent.resume(&id).unwrap();
+            for text in ["重开以后", "再一句"] {
+                ask(&mut agent, chat, text);
+                let sent = fake.seen().pop().unwrap();
+                assert_eq!([now, mixed].map(|g| sent.matches(&escaped(&format!("<tool-guide>\n{g}\n</tool-guide>\n"))).count()), [1, 1], "{k} {sent}");
+                assert_eq!(sent.matches("No sleep, no polling.").count(), 1, "{k} {sent}");
+            }
+        }
+    }
+
+    /// 用同一个数据目录的另一个程序写的会话，自带的三样都讲过了，也没有写预设：宿主自己的照样补上。很长的，还没有读完就说的那一句也有。
+    fn a_session_that_was_told_everything_else_still_gets_the_guide(dir) {
+        let fake = serve(|_| says("好"));
+        let of = |guide| fake.setup().shell().data(dir.join("data")).guide(guide).open().unwrap();
+        for more in [0, 80] {
+            let mut agent = of("另一份😀");
+            let chat = agent.session(dir).unwrap();
+            ask(&mut agent, chat, "头一句");
+            let id = agent.id(chat).to_owned();
+            drop(agent);
+            let home = dir.join("data/sessions").join(&id);
+            for name in ["log.jsonl", "meta.json"] {
+                let text = std::fs::read_to_string(home.join(name)).unwrap();
+                let at = text.find(",\"preset\":{").unwrap();
+                let end = at + text[at..].find("}}").unwrap() + 2;
+                let mut full = [&text[..at], &text[end..]].concat().replace("a background command?", "a background command or subagent?").replace("no polling.\\n", "no polling.\\n\\nBefore doing a job by hand: `x tool list`.\\n");
+                if name == "log.jsonl" {
+                    assert!(full.contains("or subagent?") && full.contains("`x tool list`"), "{full}");
+                    let turn = format!("{{\"k\":\"user\",\"text\":\"说😀\",\"at\":1}}\n{{\"k\":\"assistant\",\"text\":\"{}\",\"model\":\"p/模型\",\"at\":1}}\n{{\"k\":\"end\",\"reason\":\"completed\",\"at\":1}}\n", "很长的回答。".repeat(1500));
+                    full += &turn.repeat(more);
+                }
+                std::fs::write(home.join(name), full).unwrap();
+            }
+            let mut agent = of(GUIDE);
+            let chat = agent.resume(&id).unwrap();
+            for text in ["重开以后", "再一句"] {
+                ask(&mut agent, chat, text);
+                let sent = fake.seen().pop().unwrap();
+                assert_eq!([escaped(GUIDE), "or subagent?".into(), "`x tool list`".into()].map(|w| sent.matches(&*w).count()), [1; 3], "{more} {text} {}", sent.len());
+            }
+            // 又换回最早的那一份：它在很前面，后来的那一份说了算。
+            drop(agent);
+            let mut agent = of("另一份😀");
+            let chat = agent.resume(&id).unwrap();
+            ask(&mut agent, chat, "换回来");
+            assert!(fake.seen().pop().unwrap().contains(r#"<tool-guide>\n另一份😀\n</tool-guide>\n换回来"}"#), "{more}");
+        }
+    }
+
+    /// 压缩换掉了头一句，教学写在检查点后面，还是只有一份；再打开也不重复。
+    fn the_guide_is_told_again_after_a_compaction(dir) {
+        for shell in [true, false] {
+            // 第 5 句的回答占了很多：和第 6 句一起请它写摘要，第 7 句以前换上。写摘要的、答话的以后都这样回。
+            let fake = serve(|n| match n {
+                0..6 => vec![format!(
+                    r#"{{"choices":[{{"index":0,"delta":{{"content":"{}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{},"completion_tokens":9}}}}"#,
+                    "很长的回答😀。".repeat(400),
+                    if n < 5 { 5000 } else { 33_000 }
+                )],
+                _ => says("<summary>摘要😀</summary>"),
+            });
+            let data = dir.join(if shell { "甲" } else { "乙" });
+            let of = |guide: &str| {
+                let setup = fake.with("context = 40000\ncompaction.tail_tokens = 0\ncompaction.spare_tokens = 4096").data(&data).guide(guide);
+                if shell { setup.shell() } else { setup.view() }.open().unwrap()
+            };
+            let mut agent = of(GUIDE);
+            let chat = agent.session(dir).unwrap();
+            (0..7).for_each(|k| drop(ask(&mut agent, chat, &format!("第 {k} 句"))));
+            let sent = |text: &str| fake.seen().into_iter().rfind(|s| s.contains(&format!("{text}\"}}"))).unwrap();
+            assert_eq!(sent("第 6 句").matches(&escaped(GUIDE)).count(), 1);
+            let same = |sent: String| {
+                let at = ["</conversation-checkpoint>", &escaped(GUIDE)].map(|want| sent.find(want));
+                assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{at:?} {sent}");
+                assert_eq!((sent.matches(&escaped(GUIDE)).count(), sent.matches("No sleep, no polling.").count()), (1, shell as usize), "{sent}");
+            };
+            for text in ["压缩以后", "再一句😀"] {
+                ask(&mut agent, chat, text);
+                same(sent(text));
+            }
+            let id = agent.id(chat).to_owned();
+            drop(agent);
+            let mut agent = of(GUIDE);
+            let chat = agent.resume(&id).unwrap();
+            ask(&mut agent, chat, "重开以后");
+            same(sent("重开以后"));
+            drop(agent);
+            let mut agent = of("换了的😀");
+            let chat = agent.resume(&id).unwrap();
+            ask(&mut agent, chat, "又重开");
+            let last = sent("又重开");
+            assert!(last.contains("<tool-guide>\\n换了的😀\\n</tool-guide>\\n又重开\"}"), "{last}");
         }
     }
 

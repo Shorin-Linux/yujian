@@ -60,6 +60,9 @@ pub mod word {
     pub const LOG: usize = 13;
     pub const STOP: usize = 14;
     pub const WHOSE: usize = 15;
+    /// 宿主自己的那一段教学，连同头尾，没有的是空的。[`words`] 里没有它，由 `Agent` 接在最后。
+    #[cfg(feature = "agent")]
+    pub const OWN: usize = 16;
 }
 
 /// 现在用的那一份：和配置项一样，整个进程一份，读配置的时候换。没有交来的只有测试。
@@ -286,6 +289,14 @@ pub const JOBS: u8 = 1;
 pub const AGENTS: u8 = 2;
 pub const FIND: u8 = 4;
 pub const ALL_TAUGHT: u8 = JOBS | AGENTS | FIND;
+/// 宿主自己的那一段（[`word::OWN`]），接在上面几样后面。不算进 [`ALL_TAUGHT`]：别的程序写的会话里没有它。
+#[cfg(feature = "agent")]
+pub const OWN: u8 = 8;
+/// 它的头尾：里面是宿主写的字，有几行，哪一行都可能和事实的开头相同，要整段一起认。
+#[cfg(feature = "agent")]
+pub const OWN_OPEN: &str = "<tool-guide>\n";
+#[cfg(feature = "agent")]
+pub const OWN_CLOSE: &str = "\n</tool-guide>\n";
 /// 用户身份在第几位，它的头尾；带过、后来没有了的，说这一句。
 pub const USER: usize = 2;
 const USER_OPEN: &str = "<user>";
@@ -432,12 +443,21 @@ pub fn guide(which: u8, out: &mut String) {
             // 前面有一段的，空一行。
             out.push_str(&lesson[end + (which == FIND) as usize..]);
         }
+        #[cfg(feature = "agent")]
+        if which & OWN > 0 {
+            out.push_str(word(word::OWN));
+        }
     })()
 }
 
 /// 教学里的一句讲了哪几样。旧版写的那一句找工具的，说的是现在没有的 `tool search`，不算。
 #[cold]
 pub fn taught(line: &str) -> u8 {
+    // 和现在的不一样的不算讲过。
+    #[cfg(feature = "agent")]
+    if line.starts_with(OWN_OPEN) {
+        return (line == word(word::OWN)) as u8 * OWN;
+    }
     let has = |what| line.contains(what) as u8;
     has("background command") * JOBS | has("subagent") * AGENTS | has("tool list") * FIND
 }
@@ -476,6 +496,12 @@ pub fn seen(mut context: &str, f: &mut dyn FnMut(usize, &str)) {
 #[boot]
 #[inline(never)]
 fn notes<'a>(context: &'a str, rest: &'a str, f: &mut dyn FnMut(usize, &str)) -> &'a str {
+    #[cfg(feature = "agent")]
+    if context.starts_with(OWN_OPEN) {
+        let (own, rest) = context.split_at(fmt::find(context.as_bytes(), OWN_CLOSE.as_bytes()).map_or(context.len(), |k| k + OWN_CLOSE.len()));
+        f(GUIDE, own);
+        return rest;
+    }
     let mut n = if context.starts_with(skills::CHANGED) {
         fmt::find(context.as_bytes(), skills::CLOSE.as_bytes()).map_or(context.len(), |k| k + skills::CLOSE.len())
     } else if context.starts_with(skills::OPEN) {

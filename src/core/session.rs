@@ -418,12 +418,16 @@ impl Session {
     fn lessons(&self) -> u8 {
         let off = self.barred();
         let on = |bits| (off & bits != bits) as u8;
-        on(preset::GUIDE) * on(preset::SHELL) * (self.single.is_none() as u8 * prompt::JOBS | on(preset::SUBAGENT) * prompt::AGENTS | on(preset::TYPED) * prompt::FIND)
+        let all = on(preset::GUIDE) * on(preset::SHELL) * (self.single.is_none() as u8 * prompt::JOBS | on(preset::SUBAGENT) * prompt::AGENTS | on(preset::TYPED) * prompt::FIND);
+        // 宿主自己的那一段讲的不一定是命令，运行不了命令的也讲。
+        #[cfg(feature = "agent")]
+        let all = all | on(preset::GUIDE) * !prompt::word(prompt::word::OWN).is_empty() as u8 * prompt::OWN;
+        all
     }
 
     /// 该讲的几样里还没有讲过的，接在这一句的事实后面。平常的会话头一句走一次，什么都没有关，不去碰少用的代码。
     fn teach(&mut self, context: &mut String) {
-        let plain = self.shut() == 0 && self.rest.is_empty() && self.single.is_none() && opt::AGENT_DEPTH.get() > 0;
+        let plain = !cfg!(feature = "agent") && self.shut() == 0 && self.rest.is_empty() && self.single.is_none() && opt::AGENT_DEPTH.get() > 0;
         let all = if plain { prompt::ALL_TAUGHT } else { self.lessons() };
         prompt::guide(all & !self.taught, context);
         self.taught |= all;
@@ -895,6 +899,8 @@ fn introduce(c: &mut Conf) -> String {
 fn recall_facts(s: &mut Session, from: usize, to: usize, mut want: u16, io: &mut [u8]) -> memo::Shelf {
     let Session { log, facts, taught, told, stale, dir, .. } = s;
     let mut guide = want & 1;
+    #[cfg(feature = "agent")]
+    let mut own = true;
     if from == 0 && guide > 0 {
         *taught = 0;
     }
@@ -916,6 +922,14 @@ fn recall_facts(s: &mut Session, from: usize, to: usize, mut want: u16, io: &mut
         let mut got = 0;
         prompt::seen(&cell(log, i, "context", io), &mut #[cold] |k, line| {
             if k == prompt::GUIDE {
+                // 宿主自己的那一段照最后说的那一份：换过又换回来的，要再讲一遍。
+                #[cfg(feature = "agent")]
+                if guide > 0 && line.starts_with(prompt::OWN_OPEN) {
+                    if !core::mem::take(&mut own) {
+                        return;
+                    }
+                    *taught &= !prompt::OWN;
+                }
                 *taught |= if guide > 0 { prompt::taught(line) } else { 0 };
             } else if k >= prompt::MEMORY {
                 let k = (k > prompt::MEMORY) as usize;
@@ -3044,8 +3058,8 @@ impl Core {
             let used = if s.off != 0 { preset::mute(s.off, &mut facts, &s.facts) } else { String::new() };
             let used = if unsure { pick::UNSURE } else { &used };
             let mut context = prompt::due(facts, &mut s.facts);
-            // 平常的会话，头一句以后只看这一格。
-            if s.taught != prompt::ALL_TAUGHT {
+            // 平常的会话，头一句以后只看这一格；宿主自己的那一段不在里面。
+            if s.taught != prompt::ALL_TAUGHT || cfg!(feature = "agent") {
                 s.teach(&mut context);
             }
             if s.shelf[0].len() + s.shelf[1].len() > 0 {
