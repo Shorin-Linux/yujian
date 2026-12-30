@@ -525,6 +525,35 @@ fn a_message_to_a_busy_session_says_that_it_waits() {
     assert_eq!((r.mail(b)[0].2.as_str(), r.core.letters(b).len(), r.core.noted(b)), (&*text, 0, 0));
 }
 
+/// 排着的信，留着的开头就是全文的不占着文件，长的才占；两种都一字不差地读得出，不管一次读多少。
+#[test]
+fn a_waiting_letter_keeps_its_file_only_when_it_is_long() {
+    let path = fsx::test_dir("m-short").join("信");
+    for (text, open) in [
+        (String::new(), false),
+        ("短的😀".into(), false),
+        ("a".repeat(640), false),
+        ("a".repeat(641), true),
+        ("a".repeat(639) + "😀", true),
+        (format!("<包着的>\n{}", "b".repeat(639)), false),
+        ("好几行😀\n".repeat(1300), true),
+    ] {
+        let len = text.len();
+        std::fs::write(&path, format!("{{\"from\":\"x\",\"hops\":1}}\n{text}")).unwrap();
+        let mine = || std::fs::read_dir("/proc/self/fd").map_or(open as usize, |all| all.flatten().filter(|f| std::fs::read_link(f.path()).is_ok_and(|at| at == path)).count());
+        let l = door::read(std::fs::File::open(&path).unwrap(), "一".into()).unwrap();
+        assert_eq!(mine(), open as usize, "{len} 个字节的");
+        std::fs::remove_file(&path).unwrap();
+        for step in [1, 127, 4096] {
+            let (mut got, mut buf) = (Vec::new(), vec![0; step]);
+            while let n @ 1.. = l.part(got.len(), &mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert!(got == text.as_bytes(), "{len} 个字节的，一次读 {step} 个");
+        }
+    }
+}
+
 /// 对方的名字很长时，排着的那一行也看得到说了什么；派来的任务没有包着，头一行很长的照样只留开头。
 #[test]
 fn a_long_name_does_not_push_out_what_was_said() {

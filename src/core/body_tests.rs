@@ -1139,6 +1139,42 @@ fn tools_of_the_host_are_written_like_the_built_in_ones() {
     }
 }
 
+/// 自带的三件随便开哪几件，有没有宿主的工具：请求里就是开着的那几件照原来的先后，后面接着宿主的，别的一字不差，长度也对。哪一种接口、看不看得了图都这样。
+#[test]
+#[cfg(feature = "agent")]
+fn the_tools_of_the_host_follow_whichever_built_in_ones_are_on() {
+    let log = build("body-kit-own", &[rec(|v| log::user(v, "", "结尾是表情😀", ""))]);
+    let chat = Route::to(String::new(), "供应商/m", "high", "");
+    let kit: Rc<[Def]> = [Def { head: "\"name\":\"mine\",\"description\":\"我的😀\"".into(), schema: "{\"type\":\"object\"}".into() }].into();
+    for (route, mine) in [
+        (chat.clone(), r#"{"type":"function","function":{"name":"mine","description":"我的😀","parameters":{"type":"object"}}}"#),
+        (chat.clone().responses(None), r#"{"type":"function","name":"mine","description":"我的😀","parameters":{"type":"object"},"strict":false}"#),
+        (chat.anthropic(), r#"{"name":"mine","description":"我的😀","input_schema":{"type":"object"}}"#),
+    ] {
+        for vision in [false, true] {
+            let send = |shut: u32, kit: &Rc<[Def]>| {
+                let mut io = [0; 8192];
+                let mut plan = Plan::new(&log, 1, None, &route, 0, &"".into(), vision, preset::TYPED | shut << preset::TOOL, None, "s", &mut io);
+                plan.equip(kit);
+                let (len, mut out) = (plan.len(), Vec::with_capacity(8192));
+                while Body::new(&mut plan, &log).fill(&mut io, &mut out) {}
+                assert_eq!(out.len() as u64, len, "{shut}");
+                String::from_utf8(out).unwrap()
+            };
+            let all = send(0, &Rc::default());
+            let own: Vec<_> = (0..3).map(|i| json::get(&all, &["tools", &i.to_string()]).unwrap().0).collect();
+            let (front, back) = all.split_once(&*format!(",\"tools\":[{}]", own.join(","))).unwrap();
+            for shut in 0..8u32 {
+                let on: Vec<_> = (0..3).filter(|i| shut >> i & 1 == 0).map(|i| own[i]).collect();
+                let with = |more: &[&str]| format!("{front},\"tools\":[{}]{back}", [&on, more].concat().join(","));
+                assert_eq!(send(shut, &kit), with(&[mine]), "{shut}");
+                let bare = if on.is_empty() && route.api() != Api::Anthropic { [front, back].concat() } else { with(&[]) };
+                assert_eq!(send(shut, &Rc::default()), bare, "{shut}");
+            }
+        }
+    }
+}
+
 /// 看得了图的（自己看，或者有别的模型替它看）只在 `view` 的说明里多几个字，长度也对，哪一种接口都这样；关了 `view` 的一字不差。说两遍不会多。
 #[test]
 fn the_view_tool_says_multimodal_only_when_someone_can_see_pictures() {
@@ -1464,7 +1500,7 @@ fn any_tools_of_the_host_are_as_long_as_they_say() {
     for round in 0..400 {
         let api = dice(3) as usize;
         let route = &routes[api];
-        let off = preset::TYPED | 1 << preset::TOOL | dice(2) as u32 * preset::SHELL | dice(2) as u32 * preset::VIEW;
+        let off = preset::TYPED | dice(2) as u32 * (1 << preset::TOOL) | dice(2) as u32 * preset::SHELL | dice(2) as u32 * preset::VIEW;
         let kit: Rc<[Def]> = (0..dice(6)).map(|k| {
             let (deep, mut head) = (dice(40) as usize, format!("\"name\":\"t{k}\",\"description\":").into_bytes());
             json::esc(&"说明😀 \"引号\" \\ \n".repeat(dice(300) as usize), &mut head);

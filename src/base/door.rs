@@ -144,7 +144,7 @@ pub enum Sent {
 pub const HEAD: u8 = 0x1e;
 
 /// 把 `line` 连同描述符 `fd` 交给连接另一头的进程（见 [`receive`]），不等。自己手上的那一份照旧开着，是本机套接字的，关掉以前先叫 [`ev::Loop::lend`]，
-/// 写了一半的也算交了。
+/// 写了一半的也算交了。对面只叫了 `shutdown` 的，macOS 上也报排满（26.6 上实测），等不到头；这里没有哪里这样叫。
 #[lean]
 pub fn offer(peer: Fd, line: &mut [u8], fd: Fd) -> Sent {
     // 那里往外写不认 `MSG_DONTWAIT`，排满了会停住（26.6 上实测；收认得）。
@@ -160,9 +160,10 @@ pub fn offer(peer: Fd, line: &mut [u8], fd: Fd) -> Sent {
         0.. => Sent::Part,
         // 后两个是在路上的描述符太多、内核一时没有地方。
         _ if matches!(fsx::errno(), libc::EAGAIN | EINTR | libc::ETOOMANYREFS | libc::ENOBUFS) => Sent::Full,
-        // 带着描述符的，那里排满了报的是这个，不是 `EAGAIN`（26.6 上实测）。
+        // 带着描述符的，那里排满了有时报头一个，不报 `EAGAIN`（26.6 上实测）；后一个是这一种协议的套接字一共占的内存到了上限（xnu
+        // `uipc_socket.c` 的 `sosendcheck` 问的是 `proto_memacct_limited(so->so_proto)`，按协议算）。
         #[cfg(target_os = "macos")]
-        _ if fsx::errno() == libc::EMSGSIZE => Sent::Full,
+        _ if matches!(fsx::errno(), libc::EMSGSIZE | libc::ENOMEM) => Sent::Full,
         _ => Sent::Gone,
     }
 }

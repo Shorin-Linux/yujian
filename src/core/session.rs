@@ -1878,6 +1878,12 @@ impl Core {
         self.sessions.get(s.0 as usize).is_some_and(|sess| !sess.idle() || sess.roused() || self.standing(s) != (0, None))
     }
 
+    /// 同 [`Core::awaits`]，挂着的 `schedule_wakeup` 不算。
+    #[cfg(feature = "agent")]
+    pub(crate) fn pressing(&self, s: SessionId) -> bool {
+        self.sessions.get(s.0 as usize).is_some_and(|sess| !sess.idle() || sess.roused() || self.standing(s).0 > 0)
+    }
+
     /// 上一次退出以前挂着的 `schedule_wakeup`、循环，重开以后没有了，AI 还不知道（下一句话时告诉它，见 [`Core::missed`]）：是不是循环。
     #[cold]
     pub fn stopped(&self, s: SessionId) -> Option<bool> {
@@ -2752,6 +2758,18 @@ impl Core {
         if !queued {
             s.notes.push(note);
             kick(lp, i, 0);
+        }
+    }
+
+    /// 说好的时刻已经过了的，这就办，不等定时器：它总比说好的晚一点点（定它的时候已经过了那一刻，说出去的又只到毫秒），宿主照着时刻来的，那时它还没有响。
+    #[cfg(feature = "agent")]
+    pub(crate) fn overdue(&mut self, lp: &mut Loop) {
+        let now = fmt::now_ms();
+        for i in 0..self.sessions.len() {
+            if self.sessions[i].wake.as_ref().is_some_and(|w| w.at <= now) {
+                lp.timer_del(K_WAKE | i as u32);
+                self.due(i, lp);
+            }
         }
     }
 

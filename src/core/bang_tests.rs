@@ -52,6 +52,48 @@ fn started_bang(seen: &[String]) -> bool {
     seen.last().is_some_and(|l| l.contains(" upd  InProgress "))
 }
 
+/// 新会话的头一句就是命令：它运行着，会话的目录、日志、套接字已经在了，命令里起的宿主找得到会话；结果照常记，多不出一行。硬盘停着的，
+/// 命令照样运行，那时来找会话的等到建好。
+#[test]
+fn the_session_can_be_reached_from_its_very_first_command() {
+    let fake = model();
+    let mut r = rig("s-bang-first", &fake, false);
+    let s = r.new_session();
+    assert!(!r.log_path(s).exists());
+    let stuck = disk::tests::stall();
+    r.core.say(s, bang(&format!("echo 起了😀; {}; echo 好", wait_for("go"))), &mut r.lp);
+    r.spin(|_, seen| seen.iter().any(|l| l.contains("text=\"起了😀\\n\"")));
+    let at = r.log_path(s);
+    let dir = at.parent().unwrap().to_owned();
+    let early = std::thread::spawn(move || door::reach(&dir).is_some());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!early.is_finished() && !at.exists(), "没有等会话建好");
+    disk::tests::go_on(stuck);
+    assert!(std::fs::metadata(&at).is_ok_and(|m| m.len() == 0) && at.with_file_name("sock").exists());
+    r.spin(|core, _| core.sessions[s.0 as usize].ear > disk::Out::MAIL);
+    assert!(early.join().unwrap(), "建好了还找不到");
+    std::fs::write(r.dir.join("work/go"), "").unwrap();
+    r.pump(ended);
+    let lines = r.log_lines(s);
+    assert_eq!((kinds(&lines), field(&lines[0], &["output"])), (vec!["user".to_string(), "assistant".into(), "end".into()], "起了😀\n好\n".into()));
+    r.same_reopened(s);
+}
+
+/// 会话明明没有了的马上说，不等它建好：不留在硬盘上的（目录是空的），日志里有字、没有人在听的，套接字的文件还在也一样。
+#[test]
+fn a_session_that_is_not_there_is_told_at_once() {
+    let dir = fsx::test_dir("door-gone");
+    std::fs::write(dir.join("log.jsonl"), "一行\n").unwrap();
+    let ask = |dir: &std::path::Path| {
+        let since = std::time::Instant::now();
+        assert!(door::reach(dir).is_none());
+        since.elapsed().as_millis()
+    };
+    assert!(ask("".as_ref()) < 1000 && ask(&dir) < 1000);
+    sys::close(sys::listen(&dir));
+    assert!(dir.join("sock").exists() && ask(&dir) < 1000);
+}
+
 /// 模型正在说：掐断它，命令前面的话先进日志；命令跑着时说的话、又一条命令都等着，照说的先后办，请求只在最后发。
 #[test]
 fn words_and_commands_are_done_in_the_order_they_were_said() {

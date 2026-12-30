@@ -3,7 +3,7 @@
 
 pub mod base {
     pub mod disk {
-        pub use crate::base::disk::{full, Out, replace, wait};
+        pub use crate::base::disk::{full, Out, replace, wait, waiter};
         #[cfg(any(test, feature = "testing"))]
         pub use crate::base::disk::task;
         #[cfg(any(test, feature = "testing"))]
@@ -111,7 +111,7 @@ pub mod core {
         pub use crate::core::opt::MAX_RUNNING;
     }
     pub mod peers {
-        pub use crate::core::peers::{FORK, FORK_END, Me, VENUE, task};
+        pub use crate::core::peers::{FORK, FORK_END, Me, reach, VENUE, task};
     }
     pub mod preset {
         pub use crate::core::preset::{BARE, denied, dropped, find, FULL, KEYS, name, names, off, OLD_MEMORY, skill, TOOL};

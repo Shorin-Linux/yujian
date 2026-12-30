@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::base::ev::{self, Event, Loop, Outside};
 use crate::base::opt::{Bad, Kind, Why, split};
@@ -68,6 +68,7 @@ pub struct Setup {
     system: String,
     shell: bool,
     view: bool,
+    wakeup: bool,
     memory: Option<&'static str>,
     skills: Option<PathBuf>,
     tools: Vec<Listed>,
@@ -121,6 +122,13 @@ impl Setup {
     /// 读文件、看图片、列出目录的工具。宿主读得到的，它在哪个目录里都读得到。
     pub fn view(mut self) -> Setup {
         self.view = true;
+        self
+    }
+
+    /// 让 AI 能约一个时间：到点了在同一个会话里自己接着做。`Agent` 要一直开着，到点时要有人叫 [`Agent::turn`] 或者 [`Agent::run`]，见 [`Agent::wakeup`]。
+    /// 一个会话至多约着一次，最短多少秒是配置项 `tool.wakeup_min_s`。
+    pub fn wakeup(mut self) -> Setup {
+        self.wakeup = true;
         self
     }
 
@@ -200,9 +208,9 @@ impl Setup {
         if let Some(bad) = conf.bad.first() {
             return Err(Error(mistake(bad, self.secrets.len() as u32)));
         }
-        // 有哪几件工具由宿主说了算，配置里写的预设不看。
+        // 有哪几件工具由宿主说了算，配置里写的预设不看。没有打开定时的不写它：会话记着这一串，变了就要重新记一行。
         let on = |on| if on { "true" } else { "false" };
-        conf.preset = ["{\"name\":\"agent\",\"unlisted\":false,\"features\":{\"skills\":true,\"shell\":", on(self.shell), ",\"view\":", on(self.view), "}}"].concat();
+        conf.preset = ["{\"name\":\"agent\",\"unlisted\":false,\"features\":{\"skills\":true,\"shell\":", on(self.shell), ",\"view\":", on(self.view), if self.wakeup { ",\"schedule_wakeup\":true}}" } else { "}}" }].concat();
         let mut core = Core::with(conf);
         core.kit = kit;
         if !keeps {
@@ -333,12 +341,26 @@ impl Agent {
         Ok(())
     }
 
-    /// 打断正在做的一轮，它很快以 [`StopReason::Cancelled`](crate::StopReason::Cancelled) 结束。没有在做的，什么都不发生。
+    /// 打断正在做的一轮，它很快以 [`StopReason::Cancelled`](crate::StopReason::Cancelled) 结束。没有在做的，什么都不发生。约好的时间照常到，
+    /// 不要它的叫 [`Agent::cancel_wakeup`]。
     pub fn cancel(&mut self, chat: Session) {
         if self.has(chat) {
             self.core.cancel(chat, &mut self.lp);
             self.follow();
         }
+    }
+
+    /// AI 约好的下一次（见 [`Setup::wakeup`]）：几点，在等什么。没有约着的是 `None`。几点是给人看的：系统的时间调过，就和真正到点的时候对不上。
+    pub fn wakeup(&self, chat: Session) -> Option<(SystemTime, String)> {
+        let (at, why) = if self.has(chat) { self.core.waking(chat)? } else { return None };
+        Some((SystemTime::UNIX_EPOCH + Duration::from_millis(at), why))
+    }
+
+    /// 不要约好的那一次了，正在做的一轮照做；AI 在下一次请求里得知。交回原来有没有。
+    pub fn cancel_wakeup(&mut self, chat: Session) -> bool {
+        let had = self.has(chat) && self.core.repeat(chat, "off", &mut self.lp).is_ok();
+        self.follow();
+        had
     }
 
     /// 被打断、出了错的那一轮里没有交给模型的话，取走；没有的是空的。
@@ -351,8 +373,9 @@ impl Agent {
         self.remote.clone()
     }
 
-    /// 一直办到没有事了：回合都结束了，后台的命令也都完了。更新交给 `on`。
+    /// 一直办到没有事了：回合都结束了，后台的命令也都完了。更新交给 `on`。AI 约好的时间不等，它可能每一次都再约；已经过了的这就办。
     pub fn run(&mut self, on: &mut dyn FnMut(Session, &Update)) {
+        self.core.overdue(&mut self.lp);
         while self.busy() || self.lingers() {
             self.turn(None, on);
         }
@@ -382,10 +405,10 @@ impl Agent {
         self.busy()
     }
 
-    /// 还有没有没办完的：在做的回合，在跑的后台命令，还没有读完的会话。
+    /// 还有没有没办完的：在做的回合，在跑的后台命令，还没有读完的会话。只是约好了时间的不算，见 [`Agent::wakeup`]。
     pub fn busy(&self) -> bool {
         let mut busy = !self.loading.is_empty();
-        self.core.each(&mut |chat, _| busy = busy || self.core.awaits(chat));
+        self.core.each(&mut |chat, _| busy = busy || self.core.pressing(chat));
         busy
     }
 

@@ -617,7 +617,8 @@ impl Plan {
         }
     }
 
-    /// 带上宿主的几件工具，排在自带的后面。自带的三件都开着的不会来，`Agent` 没有 `schedule_wakeup`：那样的请求走的是另一段，见 [`Walk::next`]。
+    /// 带上宿主的几件工具，排在自带的后面。`Agent` 总是关着在 `shell` 里用的几件，所以直接调用的三件都开着也走 [`some`]；
+    /// 什么都没有关的走的是另一段，见 [`Walk::next`]。
     #[cfg(feature = "agent")]
     pub fn equip(&mut self, kit: &Rc<[Def]>) {
         if kit.is_empty() {

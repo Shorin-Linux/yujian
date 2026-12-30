@@ -153,8 +153,8 @@ fn measure(from: &mut File) -> Option<(&'static str, u32, u32)> {
     view::dimensions(mime, &head[..n], from).map(|(w, h)| (mime, w, h))
 }
 
-/// 这张 PNG 有结尾那一段（`IEND`），后面还跟着别的也算。读剪贴板的程序中途没了，管道后面的 `head` 照样算做完，读到的只有前一截；半张图发出去，
-/// 服务不收的话，这个会话往后每一句都带着它。截图多半是 PNG，别的格式不看。
+/// 这张 PNG 有结尾那一段（`IEND`），后面还跟着别的也算。头写进临时文件的那一份（[`Keeper::temp`]）可能只有前一截：给内容的程序中途没了，头看不出来。
+/// 半张图发出去，服务不收的话，这个会话往后每一句都带着它。截图多半是 PNG，别的格式不看。
 #[cold]
 fn whole(file: &File, size: u64) -> bool {
     let (mut at, mut b) = (8, [0; 8]);
@@ -546,7 +546,7 @@ mod tests {
     /// 一张 PNG 截在哪个字节上都认得出没有送完；后面还跟着别的内容的（有的手机这样存截图）是完整的。复制的文件不会只有一截，照收。
     #[test]
     fn half_a_picture_is_not_a_picture() {
-        let dir = fsx::test_dir("clip-half");
+        let dir = fsx::test_dir("pics-half");
         let at = dir.join("图");
         std::fs::create_dir_all(dir.join("blobs")).unwrap();
         // 以前被强行结束的进程写了一半的，存下一张的时候清掉。
@@ -572,7 +572,7 @@ mod tests {
     /// 编号接在会话里的、还没有说出去的后面。别的程序起的名字没有编号，一张算一个；没有图的不读日志。
     #[test]
     fn a_new_image_is_numbered_after_every_other() {
-        let dir = fsx::test_dir("clip-last");
+        let dir = fsx::test_dir("pics-last");
         let path = dir.join("log.jsonl");
         let said = |names: &[&str]| format!("[{}]", names.iter().map(|n| format!(r#"{{"name":"{n}","path":"/甲"}}"#)).collect::<Vec<_>>().join(","));
         let user = |names: &[&str], text: &str| format!(r#"{{"k":"user","text":"{text}","images":{}}}"#, said(names));

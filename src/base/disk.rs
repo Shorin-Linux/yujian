@@ -464,6 +464,18 @@ pub fn wait() {
     drop(disk().sleep(|q| q.left == 0));
 }
 
+/// 交给别的线程去 [`wait`]，等的是叫它的这个线程排的：程序里只有一条队列，测试里一个线程一条（见 [`disk`]）。
+#[cfg(not(any(test, feature = "testing")))]
+pub fn waiter() -> impl FnOnce() + Send {
+    wait
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub fn waiter() -> impl FnOnce() + Send {
+    let mine = disk();
+    move || drop(mine.sleep(|q| q.left == 0))
+}
+
 #[cfg(any(test, feature = "testing"))]
 #[cfg_attr(not(test), allow(dead_code, unused_imports))] // 里面的测试没有编进来
 pub mod tests {

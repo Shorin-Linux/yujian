@@ -5,6 +5,7 @@ use crate::base::split::lean;
 use std::path::PathBuf;
 
 use super::api::Enc;
+pub use super::door::reach;
 use super::door::{self, State};
 use super::log::{self, Log};
 use super::meta::{self, Meta};

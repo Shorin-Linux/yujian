@@ -389,8 +389,7 @@ impl Core {
         let Note { words: Words::Letter(mut l), tail, .. } = n else { return };
         let mut buf = [0; 4096];
         let mut read = #[cold] |all: usize, buf: &mut [u8]| {
-            // 开着它的时候读过一遍，多半还在内存里。
-            let n = fsx::read_some(&l.file, buf, l.at + all as u64, true, false).unwrap_or(0);
+            let n = l.part(all, buf);
             // 切在一个字中间的，下一次再读。
             let n = n - fmt::torn(&buf[..n]);
             if n > 0 {

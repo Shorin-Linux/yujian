@@ -1576,13 +1576,14 @@ mod tests {
     }
 
     /// 名字断在半个字上（内核只留 15 个字节）、另开了一组的，也停得掉。
+    /// 新的 Ubuntu 上 `sleep` 照自己的名字办事，改了名字就不能用，GNU 的那一个另叫 `gnusleep`。
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_name_cut_inside_a_character_is_found_too() {
         PHONE.set(true);
         let dir = fsx::test_dir("fell-name");
         let at = CString::new(dir.to_str().unwrap()).unwrap();
-        let cmd = c"cp $(command -v sleep) a备份数据库; echo $$ >> p; setsid ./a备份数据库 300 & echo $! >> p; wait";
+        let cmd = c"cp $(command -v gnusleep || command -v sleep) a备份数据库; echo $$ >> p; setsid ./a备份数据库 300 & echo $! >> p; wait";
         let c = spawn_piped(SH, &[c"-c", cmd], &|_| true, &[], &at).unwrap().0;
         let all = pids(&dir.join("p"), 2);
         let name = ["/proc/", &all[1].to_string(), "/comm"].concat();

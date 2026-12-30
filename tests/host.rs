@@ -8,7 +8,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use yujian::{Agent, Call, Session, Setup, StopReason, ToolStatus, Update};
 
 /// 假的模型服务：第几个请求（从 0 数）回什么由 `decide` 定，回的是 SSE 里的几条；空的是收下请求以后不说话，[`BUSY`] 是请它等一会儿再来，
@@ -90,6 +90,21 @@ fn calls(all: &[(&str, &str)]) -> Vec<String> {
     let one = |(i, (name, args)): (usize, &(&str, &str))| format!(r#"{{"index":{i},"id":"c{i}","function":{{"name":"{name}","arguments":{args:?}}}}}"#);
     let all: Vec<_> = all.iter().enumerate().map(one).collect();
     vec![format!(r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":[{}]}},"finish_reason":"tool_calls"}}]}}"#, all.join(","))]
+}
+
+/// 约好 `s` 秒以后接着做。
+fn later(s: u32) -> Vec<String> {
+    calls(&[("schedule_wakeup", &format!(r#"{{"delay_seconds":{s},"prompt":"看看 CI😀","reason":"等 CI😀"}}"#))])
+}
+
+/// 到点交给模型的那一句，在请求里的写法。
+const DUE: &str = r#"<scheduled-task id=\"t1\">\n看看 CI😀\n</scheduled-task>\n"#;
+
+/// 描述符 `fd` 在 `ms` 毫秒里可不可读。
+fn ready(fd: i32, ms: i32) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: p 是一个合法的 pollfd。
+    unsafe { libc::poll(&mut p, 1, ms) == 1 }
 }
 
 /// 请求 `sent` 里几件工具的结果，照先后。
@@ -197,8 +212,18 @@ fn children() -> String {
 impl Fake {
     /// 用它的一个配置。
     fn setup(&self) -> Setup {
-        let config = format!("models.chat = \"p/模型\"\nproviders.p.base_url = \"http://127.0.0.1:{}/v1\"\n", self.port);
+        self.with("")
+    }
+
+    /// 同 [`Fake::setup`]，配置里再加几行。
+    fn with(&self, more: &str) -> Setup {
+        let config = format!("models.chat = \"p/模型\"\nproviders.p.base_url = \"http://127.0.0.1:{}/v1\"\n{more}", self.port);
         Agent::new().config(&config).secret("p", "k-\"\\y")
+    }
+
+    /// 打开定时，一秒的也约得成。
+    fn waking(&self) -> Setup {
+        self.with("tool.wakeup_min_s = 1").wakeup()
     }
 
     fn seen(&self) -> Vec<String> {
@@ -907,6 +932,182 @@ alone! {
         let seen = fake.seen();
         assert!(seen[2].contains("read_sensor") && !seen[2].contains("\"tools\":"), "{}", seen[2]);
         assert_eq!(answers(&seen[3]), [r"21 度\n", r#"There is no tool named \"read_sensor\".\n"#]);
+    }
+
+    /// AI 约了时间：这一轮完了 `run` 就回来，宿主问得到几点、为什么；打断不动它。到点以前描述符不可读，到了就可读，自己开一轮。什么都不留在硬盘上也一样。
+    fn the_model_can_wake_itself_up_later(dir) {
+        let fake = serve(|n| if n == 0 { later(2) } else { says(["", "约好了", "看过了😀"][n]) });
+        let mut agent = fake.waking().open().unwrap();
+        let (chat, fd, from) = (agent.session(dir).unwrap(), agent.fd().unwrap(), SystemTime::now());
+        assert_eq!((ask(&mut agent, chat, "盯着 CI"), agent.busy()), ("约好了".into(), false));
+        let (at, why) = agent.wakeup(chat).unwrap();
+        let wait = Duration::from_secs(2);
+        // 时刻只记到毫秒。
+        assert!(at + Duration::from_millis(1) >= from + wait && at <= SystemTime::now() + wait && why == "等 CI😀", "{at:?} {why}");
+        agent.cancel(chat);
+        agent.remote().cancel(chat);
+        while ready(fd, 100) {
+            assert!(!agent.turn(Some(Duration::ZERO), &mut |_, u| panic!("{u:?}")));
+        }
+        assert_eq!((fake.seen().len(), agent.wakeup(chat).unwrap().0), (2, at));
+        let mut got = Got::default();
+        while got.ends.is_empty() {
+            assert!(ready(fd, 20_000), "到了点描述符也不可读");
+            agent.turn(Some(Duration::ZERO), &mut |s, u| {
+                assert_eq!(s, chat);
+                got.take(u);
+                if let Update::UserMessageChunk { text } = u {
+                    got.text += text;
+                }
+            });
+        }
+        assert!(SystemTime::now() + Duration::from_millis(50) >= at);
+        assert_eq!((&*got.text, &got.ends[..], agent.busy(), agent.wakeup(chat)), ("<scheduled-task id=\"t1\">\n看看 CI😀\n</scheduled-task>\n看过了😀", &[(StopReason::EndTurn, None)][..], false, None));
+        assert!(fake.seen()[2].contains(DUE), "{}", fake.seen()[2]);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    }
+
+    /// 每一次都再约的：`run` 每次都回得来，要不要接着等由宿主定。点已经过了才叫 `run` 的，照样办。取消了就不来，下一句话里告诉 AI；没有的取消不了。
+    fn a_wakeup_that_is_always_renewed_does_not_hold_the_host(dir) {
+        let fake = serve(|n| if n % 2 == 0 { later(1) } else { says("又约了") });
+        let mut agent = fake.waking().open().unwrap();
+        let (chat, mut got) = (agent.session(dir).unwrap(), Got::default());
+        agent.ask(chat, "盯着 CI").unwrap();
+        agent.run(&mut |_, u| got.take(u));
+        while agent.wakeup(chat).is_some() && got.ends.len() < 3 {
+            agent.turn(None, &mut |_, u| got.take(u));
+            agent.run(&mut |_, u| got.take(u));
+        }
+        assert_eq!((got.ends.len(), fake.seen().len()), (3, 6));
+        // 照说好的时刻睡，一点都不多睡：定时器比它晚一点点。
+        for n in 4..7 {
+            std::thread::sleep(agent.wakeup(chat).unwrap().0.duration_since(SystemTime::now()).unwrap_or_default());
+            agent.run(&mut |_, u| got.take(u));
+            assert_eq!((got.ends.len(), fake.seen().len()), (n, n * 2));
+        }
+        assert_eq!([agent.cancel_wakeup(chat), agent.cancel_wakeup(chat), agent.cancel_wakeup(Session(9))], [true, false, false]);
+        assert_eq!((agent.wakeup(chat), agent.wakeup(Session(9))), (None, None));
+        std::thread::sleep(Duration::from_millis(1100));
+        agent.run(&mut |_, _| panic!("取消了还来"));
+        agent.ask(chat, "怎么样了").unwrap();
+        agent.run(&mut |_, _| {});
+        let sent = &fake.seen()[12];
+        assert_eq!(sent.matches(r#"reason=\"stopped\">\nThe user stopped this.\n</scheduled-task>"#).count(), 1, "{sent}");
+    }
+
+    /// 没有事的时候别的线程叫醒过，`run` 不把它用掉：后面等着的 `turn` 马上回来。约着时间也一样。
+    fn an_idle_run_leaves_the_wake_for_the_next_turn(dir) {
+        let fake = serve(|n| if n == 0 { later(600) } else { says("好") });
+        let mut agent = fake.waking().open().unwrap();
+        let (chat, fd) = (agent.session(dir).unwrap(), agent.fd().unwrap());
+        for said in [None, Some("盯着 CI")] {
+            said.into_iter().for_each(|said| drop(ask(&mut agent, chat, said)));
+            while ready(fd, 50) {
+                agent.turn(Some(Duration::ZERO), &mut |_, _| {});
+            }
+            let remote = agent.remote();
+            std::thread::spawn(move || remote.wake()).join().unwrap();
+            let from = Instant::now();
+            agent.run(&mut |_, _| {});
+            agent.turn(None, &mut |_, _| {});
+            assert!(from.elapsed() < Duration::from_secs(5), "{:?}", from.elapsed());
+        }
+        assert!(agent.wakeup(chat).is_some());
+    }
+
+    /// 后台的命令照样等它完，约好的时间不等；取消的只是时间，命令还在跑。
+    fn commands_are_waited_for_but_not_the_wakeup(dir) {
+        let both = calls(&[("shell", r#"{"command":"sleep 0.5; echo 完了","description":"试","run_in_background":true}"#), ("schedule_wakeup", r#"{"delay_seconds":600,"prompt":"看看"}"#)]);
+        let fake = serve(move |n| if n % 3 == 0 { both.clone() } else { says("好") });
+        let mut agent = fake.waking().shell().open().unwrap();
+        let chat = agent.session(dir).unwrap();
+        for (n, cancel) in [(3, false), (6, true)] {
+            let mut ends = 0;
+            agent.ask(chat, "办").unwrap();
+            while ends == 0 {
+                agent.turn(None, &mut |_, u| ends += matches!(u, Update::TurnEnd { .. }) as u32);
+            }
+            assert!(agent.busy(), "命令还在跑");
+            assert!(!cancel || agent.cancel_wakeup(chat));
+            agent.run(&mut |_, _| {});
+            // 没有写为什么的，是到点要办的那句话。
+            assert_eq!((agent.busy(), agent.wakeup(chat).map(|w| w.1)), (false, (!cancel).then(|| "看看".into())));
+            assert!(fake.seen().len() == n && fake.seen()[n - 1].contains(r"完了\n"), "{}", fake.seen().len());
+        }
+    }
+
+    /// 几个会话各约各的：一个到了点，另一个正忙着，不耽误。
+    fn a_wakeup_belongs_to_its_session(dir) {
+        let fake = serve(|n| match n { 0 => later(1), 2 => Vec::new(), _ => says("好") });
+        let mut agent = fake.waking().open().unwrap();
+        let (chat, other) = (agent.session(dir).unwrap(), agent.session(dir).unwrap());
+        ask(&mut agent, chat, "盯着 CI");
+        assert!(agent.wakeup(chat).is_some() && agent.wakeup(other).is_none());
+        agent.ask(other, "在吗").unwrap();
+        // 收下以后不说话的是另一个会话的请求。
+        while fake.seen().len() < 3 {
+            agent.turn(None, &mut |_, _| {});
+        }
+        let mut ended = Vec::new();
+        while ended.is_empty() {
+            agent.turn(None, &mut |s, u| if matches!(u, Update::TurnEnd { .. }) { ended.push(s) });
+        }
+        assert_eq!((ended, agent.busy()), (vec![chat], true));
+        assert!(fake.seen()[3].contains(DUE));
+        agent.remote().cancel(other);
+        agent.run(&mut |_, _| {});
+        assert_eq!((agent.busy(), fake.seen().len()), (false, 4));
+    }
+
+    /// 丢掉 `Agent`，约好的就没有了：重开以后不来，AI 在下一句话里得知，只说一次；这一次没有打开定时的也一样，AI 再约，告诉它没有这件工具。没有关的时候再打开同一个会话，还约着。
+    fn a_wakeup_is_gone_after_the_session_is_opened_again(dir) {
+        let fake = serve(|n| if matches!(n % 5, 0 | 3) { later(1) } else { says("好") });
+        for (k, on) in [true, false].into_iter().enumerate() {
+            let data = || dir.join(format!("data-{on}"));
+            let mut agent = fake.waking().data(data()).open().unwrap();
+            let chat = agent.session(dir).unwrap();
+            ask(&mut agent, chat, "盯着 CI");
+            let id = agent.id(chat).to_owned();
+            assert_eq!(agent.resume(&id).unwrap(), chat);
+            assert!(agent.wakeup(chat).is_some());
+            drop(agent);
+            let clocks = std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|e| std::fs::read_link(e.unwrap().path()).ok()).filter(|to| to.to_string_lossy().contains("timerfd")).count();
+            assert_eq!(clocks, 0);
+            std::thread::sleep(Duration::from_millis(1100));
+            let setup = if on { fake.waking() } else { fake.setup() };
+            let mut agent = setup.data(data()).open().unwrap();
+            let chat = agent.resume(&id).unwrap();
+            agent.run(&mut |_, u| assert!(!matches!(u, Update::TurnEnd { .. })));
+            assert_eq!((agent.wakeup(chat), fake.seen().len()), (None, k * 5 + 2));
+            ask(&mut agent, chat, "怎么样了");
+            ask(&mut agent, chat, "再约一次");
+            let seen = fake.seen();
+            for sent in &seen[k * 5 + 2..] {
+                assert_eq!((sent.matches(r#"<scheduled-task id=\"t1\" reason=\"aborted\">\n</scheduled-task>"#).count(), sent.contains(r#""name":"schedule_wakeup","description""#)), (1, on), "{sent}");
+            }
+            assert_eq!(agent.wakeup(chat).is_some(), on);
+            assert_eq!(answers(seen.last().unwrap()).last().unwrap().contains("There is no tool named"), !on);
+        }
+    }
+
+    /// 三件自带的、宿主的都开着：四件都在请求里，照先后；没有一句讲宿主没有的东西。不打开的，请求里没有它。
+    fn every_tool_can_be_on_together(dir) {
+        let fake = serve(|n| if n == 0 { calls(&[("mine", "{}"), ("shell", r#"{"command":"echo 命令","description":"试"}"#), ("schedule_wakeup", r#"{"delay_seconds":5,"prompt":"看看"}"#), ("mine", "{}")]) } else { says("好") });
+        let all = || fake.with("").shell().view().tool("mine", "", "", |call| call.reply("我的😀"));
+        for (setup, names) in [(all().wakeup(), &["schedule_wakeup", "shell", "view", "mine"][..]), (all(), &["shell", "view", "mine"])] {
+            let mut agent = setup.open().unwrap();
+            let chat = agent.session(dir).unwrap();
+            ask(&mut agent, chat, "办");
+            let sent = fake.seen().pop().unwrap();
+            let tools = sent.split_once("\"tools\":").unwrap().1;
+            let got: Vec<_> = tools.split("\"function\":{\"name\":\"").skip(1).map(|t| t.split('"').next().unwrap()).collect();
+            assert_eq!((got, sent.contains("At least 60.")), (names.to_vec(), names.len() == 4), "{sent}");
+            assert!(!["/loop", "BIN", "tool list"].iter().any(|no| sent.contains(no)), "{sent}");
+        }
+        let sent = &fake.seen()[1];
+        let got = answers(sent);
+        assert_eq!((got[0], got[1], got[3]), (r"我的😀\n", r"命令\n", r"我的😀\n"));
+        assert!(got[2].starts_with("Next iteration at "), "{}", got[2]);
     }
 
     /// 命令看得到的环境变量用宿主的名字开头；叫本程序的那一个没有。

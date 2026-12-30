@@ -61,6 +61,11 @@ impl Core {
         let said = self.sessions[i].pending.remove(0).text;
         running(sid, &said, sink);
         self.mark(i);
+        // 命令里可能又起宿主来找这个会话；头一句就是它的，会话的目录还没有建：先让写盘线程建好。不等它，硬盘停住的时候命令也要能运行。
+        let out = self.sessions[i].log.out();
+        if out.unborn() {
+            out.append(Vec::new());
+        }
         let (s, t0) = (&mut self.sessions[i], fmt::mono_ms());
         let route = s.route(&self.conf).clone();
         let prog = self.prog.get_or_insert_with(#[cold] || shell::Prog::find(&self.conf.shell, self.conf.env));

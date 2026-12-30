@@ -25,12 +25,13 @@ use crate::base::{fmt, fsx, json, sys};
 
 pub const INBOX: &str = "inbox";
 
-/// 一封到了的信。文件一直开着：别处把它删了也读得完。
+/// 一封到了的信。
 pub struct Letter {
-    pub file: File,
+    /// 原文比 [`Letter::head`] 长的才有，一直开着：别处把它删了也读得完。
+    file: Option<File>,
     name: String,
     /// 原文从第几个字节起。
-    pub at: u64,
+    at: u64,
     /// 原文的开头，还没有交给模型的时候给人看一行。
     pub head: Box<str>,
     /// 它是第几手；0 是说暂停了。
@@ -41,6 +42,23 @@ pub struct Letter {
     pub quiet: bool,
     /// 打开子代理的会话时就在的，见 [`super::Core::load_session`]。
     pub old: bool,
+}
+
+impl Letter {
+    /// 从原文的第 `off` 个字节起读一截，交回读到了多少，到头了的是 0。
+    #[lean]
+    pub fn part(&self, off: usize, buf: &mut [u8]) -> usize {
+        match &self.file {
+            // 收下的时候读过一遍，多半还在内存里。
+            Some(file) => fsx::read_some(file, buf, self.at + off as u64, true, false).unwrap_or(0),
+            None => {
+                let rest = self.head.as_bytes().get(off..).unwrap_or_default();
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                n
+            }
+        }
+    }
 }
 
 /// 收件目录里叫 `name` 的文件：写完了没有、是哪个进程写的。不是信的是 `None`。
@@ -342,7 +360,7 @@ impl Door {
 
 /// 读一封信的头一行，原文走一遍：它不是 UTF-8 的不收；走过的已经在内存里，写进日志时不用等硬盘。
 #[lean]
-fn read(file: File, name: String) -> Option<Letter> {
+pub(super) fn read(file: File, name: String) -> Option<Letter> {
     let mut buf = [0; 4096];
     let (mut head, mut at, mut have) = (None, 0, 0);
     loop {
@@ -372,17 +390,41 @@ fn read(file: File, name: String) -> Option<Letter> {
         buf.copy_within(have - keep..have, 0);
         have = keep;
     }
-    let (at, hops, tail, head) = head?;
+    let end = at;
+    let (at, hops, tail, head): (_, _, _, Box<str>) = head?;
+    // 留着的开头就是全文的，不再占着一个文件：子代理派得多的时候，排着的信有几十封。
+    let file = (end - at > head.len() as u64).then_some(file);
     Some(Letter { file, name, at, head, hops, tail, quiet: false, old: false })
 }
 
 /// 一封信留在内存里的开头至多多少个字节：外面包着的一行（见 [`super::peers::VENUE`]），和够写满一行的字。
 const HEAD: usize = 640;
 
+/// 会话刚开始的时候，等写盘线程建好它至多几毫秒。平常一毫秒都不到，硬盘在忙的时候会久得多。
+const BORN_MS: u32 = 3000;
+
+/// 会话起的命令连上它自己的会话 `dir`。头一句就起的命令，会话的目录、日志、套接字可能还没有建好：日志还没有、或者还是空的，隔十毫秒再连。
+/// 套接字在写第一行以前就开好了，所以日志里有字还连不上的，是会话已经关了，不等；不留在硬盘上的会话给命令的目录是空的，也不等。
+/// 目录没有了的（会话删掉了）和还没有建的分不出来，等满才知道。
+#[lean]
+pub fn reach(dir: &Path) -> Option<sys::Pipe> {
+    let mut left = if dir.as_os_str().is_empty() { 0 } else { BORN_MS };
+    loop {
+        // 先看日志再连：反过来的话，两步之间刚好建完的会当成关了。
+        let begun = fsx::stat(&dir.join("log.jsonl")).is_ok_and(#[cold] |s| s.size > 0);
+        match sys::dial(dir, true) {
+            Ok(line) => return Some(line),
+            Err(_) if begun || left == 0 => return None,
+            Err(_) => sys::ready(-1, false, 10),
+        };
+        left = left.saturating_sub(10);
+    }
+}
+
 /// 问会话 `dir` 一句（方法名、参数的原文），等它答：交回结果的原文。它没有开着、断开了的是 `None`。
 #[lean]
 pub fn ask(dir: &Path, method: &str, params: &str) -> Option<String> {
-    let line = sys::dial(dir, true).ok()?;
+    let line = reach(dir)?;
     let said = fill("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"@\",\"params\":%}\n", &[S(method), S(params)]);
     // 一句放得进空的缓冲。
     sys::send(sys::raw(&line), said.as_bytes());
