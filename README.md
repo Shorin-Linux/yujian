@@ -47,4 +47,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 许可证
 
-[MPL-2.0](LICENSE)
+yujian 使用 [AGPL-3.0-or-later](LICENSE)。

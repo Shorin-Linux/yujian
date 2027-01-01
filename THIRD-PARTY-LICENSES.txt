@@ -1,5 +1,5 @@
 Third-party software compiled into programs that use yujian, with the full text of each license.
-yujian itself is licensed under MPL-2.0 (see LICENSE).
+yujian itself is licensed under AGPL-3.0-or-later (see LICENSE).
 
 ================================================================================
 The Rust standard library: core, alloc, std (MIT OR Apache-2.0)
